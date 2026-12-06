@@ -24,6 +24,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_setClipboard
 // @grant        GM_getResourceText
 // @grant        GM_registerMenuCommand
 
@@ -38,8 +39,7 @@
      * ==================================================================== */
 
     const Store = (() => {
-        // min 版 createStrCompress 會把 onmessage 直接接在 pako 後面，
-        // pako 結尾的 sourceMappingURL 沒換行就會把 onmessage 註解掉
+        // min 版 createStrCompress 會把 onmessage 直接接在 pako 後面，3.0.3 pako 結尾的 sourceMappingURL 沒換行就會把 onmessage 註解掉
         const pako = GM_getResourceText('pako');
         const keys = {
             account: Lib.$domain,
@@ -52,7 +52,11 @@
         let ready = null;
 
         const codec = () => (worker ??= Lib.createStrCompress(pako ? `${pako}\n` : undefined));
-        const queue = task => (chain = chain.then(task, task));
+        const queue = task => {
+            const result = chain.then(task);
+            chain = result.catch(() => { });
+            return result;
+        };
 
         function init() {
             return ready ??= Promise.all(Object.entries(keys).map(async ([name, key]) => {
@@ -62,15 +66,21 @@
             }));
         }
 
-        function get(name, fallback = null) {
-            return cache.has(name) ? cache.get(name) : fallback;
-        }
+        const get = (name, fallback = null) => cache.get(name) ?? fallback;
 
         function set(name, value) {
             if (value == null) return del(name);
 
+            const previous = cache.get(name);
             cache.set(name, value);
-            return queue(async () => Lib.setV(keys[name], await codec().compress(value)));
+            return queue(async () => {
+                try {
+                    Lib.setV(keys[name], await codec().compress(value));
+                } catch (error) {
+                    if (cache.get(name) === value) previous ? cache.set(name, previous) : cache.delete(name);
+                    throw error;
+                }
+            });
         }
 
         function del(name) {
@@ -91,7 +101,7 @@
                 encryptedMode: false,
                 saveKey: false,
                 key: null, // 保存金鑰時才寫入，否則為 null
-                encMeta: null, // { accSalt, accIv, pwSalt, pwIv } base64
+                salt: null,
                 mode: 'autofill', // 'autofill' | 'autoprompt'
                 autoLoginAfterFill: false,
                 customLoginScript: ''
@@ -119,8 +129,18 @@
             const stored = getStored();
             if (!stored) return false;
 
-            Store.set('account', { ...stored, ...patch });
+            Store.set('account', { ...stored, ...patch })
+                .catch(error => console.error('[AutoLogin] 保存設定失敗:', error));
             return true;
+        }
+
+        async function unlock(entry, passphrase) {
+            const master = !entry.encryptedMode
+                ? await Crypto.master(null, entry.salt)
+                : passphrase ? await Crypto.master(passphrase, entry.salt) : entry.key;
+
+            if (!master) throw new Error('尚未提供解密金鑰');
+            return Crypto.open(entry, master);
         }
 
         // 讀：Store 已解壓，這裡只負責解密
@@ -128,37 +148,40 @@
             const stored = getStored();
             if (!stored) return null;
 
-            const key = passphrase || stored.key
-                || (stored.encryptedMode ? null : await Crypto.getDefaultPassphrase(Lib.$domain));
-
-            if (!key) return { ...stored, account: '', password: '', _locked: true };
+            const locked = { ...stored, account: '', password: '', _locked: true };
+            if (stored.encryptedMode && !passphrase && !stored.key) return locked;
 
             try {
-                const credentials = await Crypto.decryptPair(stored, key);
-                return { ...stored, ...credentials, _locked: false };
+                return { ...stored, ...await unlock(stored, passphrase), _locked: false };
             } catch (error) {
                 console.warn('[AutoLogin] 無法解密帳號資料:', error);
-                return { ...stored, account: '', password: '', _locked: true };
+                return locked;
             }
         }
 
         // 寫：加密 → 壓縮 → 存
-        async function write(config, account, password) {
-            const key = config.key || await Crypto.getDefaultPassphrase(Lib.$domain);
+        async function write(config, account, password, passphrase) {
+            let { salt, key } = config;
 
-            const encrypted = await Crypto.encryptPair(account, password, key);
-            return Store.set('account', {
-                ...config,
-                ...encrypted,
-                key: config.saveKey ? key : null
-            });
+            if (!config.encryptedMode) {
+                salt = Crypto.randomSalt();
+                key = await Crypto.master(null, salt);
+            } else if (passphrase) {
+                salt = Crypto.randomSalt();
+                key = await Crypto.master(passphrase, salt);
+            } else if (!key) {
+                throw new Error('尚未提供加密金鑰');
+            }
+
+            const sealed = await Crypto.seal(account, password, key);
+            return Store.set('account', { ...config, ...sealed, salt, key: config.saveKey ? key : null });
         }
 
         function remove() {
             Store.del('account');
         }
 
-        return { template, currentUrl, getStored, get, updateConfig, read, write, remove };
+        return { template, currentUrl, getStored, get, updateConfig, unlock, read, write, remove };
     })();
 
     /* ======================================================================
@@ -202,9 +225,9 @@
             * { box-sizing: border-box; font-family: var(--${Namespace}-font); }
             .${Namespace}-panel {
                 position: fixed;
-                top: var(--${Namespace}-panel-top, 16vh);
-                left: var(--${Namespace}-panel-left, 50%);
-                transform: var(--${Namespace}-panel-transform, translateX(-50%));
+                top: 16vh;
+                left: 50%;
+                transform: translateX(-50%);
                 width: clamp(360px, var(--${Namespace}-panel-w, 540px), 96vw);
                 max-height: 88vh;
                 background: var(--${Namespace}-bg);
@@ -255,12 +278,11 @@
             .${Namespace}-field { margin-bottom: 12px; }
             .${Namespace}-label { display: block; margin-bottom: 5px; font-size: 12px; color: var(--${Namespace}-fg-muted); }
             .${Namespace}-input-wrap { position: relative; display: flex; align-items: center; }
-            .${Namespace}-input, .${Namespace}-textarea, .${Namespace}-select {
+            .${Namespace}-input {
                 width: 100%; padding: 8px 10px; border: 1px solid var(--${Namespace}-border);
                 border-radius: 8px; background: var(--${Namespace}-bg); color: var(--${Namespace}-fg); font-size: 13px;
             }
-            .${Namespace}-input:focus, .${Namespace}-textarea:focus, .${Namespace}-select:focus { outline: 2px solid var(--${Namespace}-accent); outline-offset: 1px; }
-            .${Namespace}-textarea { min-height: 90px; font-family: monospace; resize: vertical; }
+            .${Namespace}-input:focus { outline: 2px solid var(--${Namespace}-accent); outline-offset: 1px; }
             .${Namespace}-icon-btn {
                 position: absolute; right: 6px; border: none; background: transparent;
                 cursor: pointer; color: var(--${Namespace}-fg-muted); padding: 4px; border-radius: 6px; font-size: 13px;
@@ -298,6 +320,13 @@
             .${Namespace}-radio-item { display: flex; align-items: center; gap: 5px; font-size: 12.5px; }
             .${Namespace}-hint { font-size: 11.5px; color: var(--${Namespace}-fg-muted); line-height: 1.5; margin: 10px; }
             .${Namespace}-mask-value { font-family: monospace; font-size: 13px; }
+            .${Namespace}-toast {
+                position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
+                z-index: 2147483001; padding: 9px 16px; border-radius: 8px; pointer-events: none;
+                background: var(--${Namespace}-fg); color: var(--${Namespace}-bg);
+                box-shadow: var(--${Namespace}-shadow); font-size: 12.5px;
+            }
+            .${Namespace}-toast.error { background: var(--${Namespace}-danger); color: #fff; }
             .${Namespace}-script-editor {
                 position: relative; height: 300px; margin: 0 0 12px; overflow: hidden;
                 background: var(--${Namespace}-bg-2); border: 1px solid var(--${Namespace}-border);
@@ -325,68 +354,16 @@
             }
         `;
 
-        function toNumber(value) {
-            if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-            if (typeof value === 'string') {
-                const parsed = Number.parseFloat(value);
-                return Number.isFinite(parsed) ? parsed : null;
-            }
-            return null;
-        }
-
-        function normalizePanel(panel) {
-            const width = toNumber(panel?.w);
-            const height = toNumber(panel?.h);
-            return {
-                x: toNumber(panel?.x),
-                y: toNumber(panel?.y),
-                w: width !== null && width > 0 ? width : Defaults.panel.w,
-                h: height !== null && height > 0 ? height : null
-            };
-        }
-
-        function cleanPanel(panel) {
-            const cleaned = {};
-            const x = toNumber(panel?.x);
-            const y = toNumber(panel?.y);
-            const width = toNumber(panel?.w);
-            const height = toNumber(panel?.h);
-
-            if (x !== null) cleaned.x = x;
-            if (y !== null) cleaned.y = y;
-            if (width !== null && width > 0) cleaned.w = width;
-            if (height !== null && height > 0) cleaned.h = height;
-
-            if (Object.keys(cleaned).length === 1 && cleaned.w === Defaults.panel.w) {
-                return {};
-            }
-            return cleaned;
-        }
-
-        function updateStored(mutator) {
-            const stored = Store.get('style', null) || {};
-            const next = { ...stored };
-            mutator(next);
-
-            if (next.panel) {
-                const cleanedPanel = cleanPanel(next.panel);
-                if (Object.keys(cleanedPanel).length) next.panel = cleanedPanel;
-                else delete next.panel;
-            }
-
-            Store.set('style', next);
+        function save(patch) {
+            Store.set('style', { ...Store.get('style', null), ...patch })
+                .catch(error => console.warn('[AutoLogin] 保存樣式失敗:', error));
         }
 
         function load() {
             const stored = Store.get('style', null) || {};
-            const storedTheme = stored.theme || {};
             return {
-                theme: {
-                    ...Defaults.theme,
-                    ...storedTheme,
-                    vars: { ...(storedTheme.vars || {}) }
-                },
-                panel: normalizePanel(stored.panel)
+                theme: { ...Defaults.theme, ...stored.theme, vars: { ...stored.theme?.vars } },
+                panel: { ...Defaults.panel, ...stored.panel }
             };
         }
 
@@ -396,30 +373,18 @@
             if (themeConfig.mode === 'dark') hostElement.setAttribute('data-theme', 'dark');
             else hostElement.removeAttribute('data-theme');
 
-            if (themeConfig.mode === 'custom' && themeConfig.vars) {
+            if (themeConfig.mode === 'custom') {
                 Object.entries(themeConfig.vars).forEach(([key, value]) => {
                     hostElement.style.setProperty(`--${Namespace}-${key}`, value);
                 });
             }
         }
 
-        function saveTheme(themeConfig) {
-            updateStored(style => { style.theme = themeConfig; });
-        }
-
-        function savePosition(left, top) {
-            updateStored(style => {
-                style.panel = { ...(style.panel || {}), x: left, y: top };
-            });
-        }
-
-        function saveSize(width, height) {
-            updateStored(style => {
-                style.panel = { ...(style.panel || {}), w: width, h: height };
-            });
-        }
-
-        return { css, load, apply, saveTheme, savePosition, saveSize };
+        return {
+            css, load, apply,
+            saveTheme: theme => save({ theme }),
+            savePanel: panel => save({ panel })
+        };
     })();
 
     /* ======================================================================
@@ -429,14 +394,12 @@
     const createUI = {
         switch({ checked = false, onChange } = {}) {
             const label = Lib.createElement('label', { class: `${Namespace}-switch` });
-            const input = Lib.createElement(label, 'input', {
+            label._input = Lib.createElement(label, 'input', {
                 type: 'checkbox',
                 checked,
                 on: { change: event => onChange?.(event.target.checked) }
             });
             Lib.createElement(label, 'span', { class: `${Namespace}-slider` });
-
-            label._input = input;
             return label;
         },
         row({ label, desc, control }) {
@@ -455,11 +418,10 @@
         },
         radioGroup({ name, options, value, onChange }) {
             const group = Lib.createElement('div', { class: `${Namespace}-radio-group` });
-            const radios = [];
 
             options.forEach(([optionValue, label]) => {
-                const item = Lib.createElement('label', { class: `${Namespace}-radio-item` });
-                const radio = Lib.createElement(item, 'input', {
+                const item = Lib.createElement(group, 'label', { class: `${Namespace}-radio-item` });
+                Lib.createElement(item, 'input', {
                     type: 'radio',
                     name,
                     value: optionValue,
@@ -467,25 +429,17 @@
                     on: { change: event => event.target.checked && onChange?.(optionValue) }
                 });
                 Lib.createElement(item, 'span', { text: label });
-                radios.push(radio);
-                group.appendChild(item);
             });
-
-            group._radios = radios;
-            group._setValue = next => {
-                radios.forEach(radio => { radio.checked = radio.value === next; });
-            };
 
             return group;
         },
-        textInput({ label, type = 'text', value = '', placeholder = '', onInput, iconBtn } = {}) {
+        textInput({ label, type = 'text', value = '', placeholder = '', iconBtn } = {}) {
             const wrap = Lib.createElement('div', { class: `${Namespace}-input-wrap` });
             const input = Lib.createElement(wrap, 'input', {
                 class: `${Namespace}-input`,
                 type,
                 placeholder,
-                value,
-                on: { input: event => onInput?.(event.target.value) }
+                value
             });
 
             if (iconBtn) {
@@ -503,18 +457,6 @@
             field._input = input;
             return field;
         },
-        textArea({ label, value = '', placeholder = '', onInput } = {}) {
-            const textarea = Lib.createElement('textarea', {
-                class: `${Namespace}-textarea`,
-                placeholder,
-                on: { input: event => onInput?.(event.target.value) }
-            });
-            textarea.value = value;
-
-            const field = createUI.field({ label, control: textarea });
-            field._input = textarea;
-            return field;
-        },
         button(label, { variant = '', onClick } = {}) {
             return Lib.createElement('button', {
                 class: `${Namespace}-btn ${variant}`.trim(),
@@ -524,66 +466,72 @@
             });
         },
         tabs(tabDefinitions) {
-            const tabBar = Lib.createElement('div', { class: `${Namespace}-tabs` });
-            const tabBody = Lib.createElement('div');
-            const tabPanels = {};
+            const container = Lib.createElement('div');
+            const tabBar = Lib.createElement(container, 'div', { class: `${Namespace}-tabs` });
+            const tabBody = Lib.createElement(container, 'div');
+            const items = [];
 
-            function activate(key) {
-                Object.values(tabPanels).forEach(item => {
-                    item.button.classList.remove('active');
-                    item.panel.classList.remove('active');
+            function activate(index) {
+                items.forEach((item, i) => {
+                    item.button.classList.toggle('active', i === index);
+                    item.panel.classList.toggle('active', i === index);
                 });
-
-                const target = tabPanels[key];
-                if (!target) return;
-
-                target.button.classList.add('active');
-                target.panel.classList.add('active');
-                tabDefinitions.find(definition => definition.key === key)?.onShow?.();
+                tabDefinitions[index].onShow?.();
             }
 
             tabDefinitions.forEach((definition, index) => {
-                const activeClass = index === 0 ? ' active' : '';
-                const panel = Lib.createElement('div', { class: `${Namespace}-tab-panel${activeClass}` });
+                const panel = Lib.createElement(tabBody, 'div', { class: `${Namespace}-tab-panel` });
                 definition.render(panel);
 
-                const button = Lib.createElement('button', {
-                    class: `${Namespace}-tab-btn${activeClass}`,
+                const button = Lib.createElement(tabBar, 'button', {
+                    class: `${Namespace}-tab-btn`,
                     type: 'button',
                     text: definition.label,
-                    on: { click: () => activate(definition.key) }
+                    on: { click: () => activate(index) }
                 });
-
-                tabPanels[definition.key] = { button, panel };
-                tabBar.appendChild(button);
-                tabBody.appendChild(panel);
+                items.push({ button, panel });
             });
 
-            const container = Lib.createElement('div');
-            container.append(tabBar, tabBody);
+            activate(0);
             return container;
         },
-        frame({ suffix, title, onClose } = {}) {
-            const { host, shadow } = createUI.shadowHost(suffix);
+        shadowHost() {
+            const host = Lib.createElement(document.documentElement, 'div');
+            host.style.all = 'initial';
+
+            const shadow = host.attachShadow({ mode: 'closed' });
+            shadow.appendChild(Lib.createElement('style', { text: Appearance.css }));
             Appearance.apply(host, Appearance.load().theme);
 
-            const closeButton = Lib.createElement('button', {
-                class: `${Namespace}-close-btn`,
-                type: 'button',
-                title: '關閉',
-                text: '✕',
-                on: { click: () => (onClose ? onClose(host) : host.remove()) }
-            });
+            return { host, shadow };
+        },
+        frame({ title, onClose } = {}) {
+            const { host, shadow } = createUI.shadowHost();
+
             const handle = Lib.createElement('div', { class: `${Namespace}-handle` });
             handle.append(
                 Lib.createElement('span', { class: `${Namespace}-title`, text: title }),
-                closeButton
+                Lib.createElement('button', {
+                    class: `${Namespace}-close-btn`,
+                    type: 'button',
+                    title: '關閉',
+                    text: '✕',
+                    on: { click: () => (onClose ? onClose() : host.remove()) }
+                })
             );
 
-            return { host, shadow, handle, closeButton };
+            return { host, shadow, handle };
         },
-        popup({ suffix, title, width = 280, anchor = null } = {}) {
-            const { host, shadow, handle } = createUI.frame({ suffix, title });
+        toast(text, { error = false } = {}) {
+            const { host, shadow } = createUI.shadowHost();
+            shadow.appendChild(Lib.createElement('div', {
+                class: `${Namespace}-toast${error ? ' error' : ''}`,
+                text
+            }));
+            setTimeout(() => host.remove(), 2200);
+        },
+        popup({ title, width = 280, anchor = null } = {}) {
+            const { host, shadow, handle } = createUI.frame({ title });
             const body = Lib.createElement('div', { style: 'padding: 14px;' });
             const box = Lib.createElement('div', {
                 class: `${Namespace}-panel ${Namespace}-popup`,
@@ -596,50 +544,43 @@
             return {
                 host,
                 body,
-                position: () => {
-                    if (anchor) createUI.positionPopup(box, anchor);
-                }
+                position: () => anchor && createUI.positionPopup(box, anchor)
             };
         },
-        makeDraggable(box, handle) {
-            let active = false;
-            let startX = 0;
-            let startY = 0;
-            let startLeft = 0;
-            let startTop = 0;
+        makeDraggable(box, handle, onEnd) {
+            let offset = null;
 
             handle.on('pointerdown', event => {
                 if (event.target.closest(`.${Namespace}-close-btn`)) return;
 
                 const rect = box.getBoundingClientRect();
-                active = true;
-                startX = event.clientX;
-                startY = event.clientY;
-                startLeft = rect.left;
-                startTop = rect.top;
+                offset = { x: event.clientX - rect.left, y: event.clientY - rect.top };
                 box.style.left = `${rect.left}px`;
                 box.style.top = `${rect.top}px`;
                 box.style.transform = 'none';
-                handle.setPointerCapture?.(event.pointerId);
+                handle.setPointerCapture(event.pointerId);
             });
 
             handle.on('pointermove', event => {
-                if (!active) return;
+                if (!offset) return;
 
-                const rect = box.getBoundingClientRect();
-                const left = Math.min(Math.max(startLeft + event.clientX - startX, 0), Math.max(0, window.innerWidth - rect.width));
-                const top = Math.min(Math.max(startTop + event.clientY - startY, 0), Math.max(0, window.innerHeight - rect.height));
+                const left = Math.min(Math.max(event.clientX - offset.x, 0), Math.max(0, window.innerWidth - box.offsetWidth));
+                const top = Math.min(Math.max(event.clientY - offset.y, 0), Math.max(0, window.innerHeight - box.offsetHeight));
                 box.style.left = `${left}px`;
                 box.style.top = `${top}px`;
             });
 
             ['pointerup', 'pointercancel'].forEach(type => {
-                handle.on(type, () => { active = false; });
+                handle.on(type, () => {
+                    if (!offset) return;
+                    offset = null;
+                    onEnd?.({ left: parseFloat(box.style.left), top: parseFloat(box.style.top) });
+                });
             });
         },
         positionPopup(box, anchor) {
-            const container = anchor?.closest?.('form') || anchor?.parentElement || anchor;
-            const rect = container?.getBoundingClientRect?.();
+            const container = anchor.closest?.('form') || anchor.parentElement || anchor;
+            const rect = container.getBoundingClientRect?.();
             if (!rect?.width || !rect?.height) return;
 
             const margin = 12;
@@ -671,17 +612,6 @@
             box.style.left = `${position.left}px`;
             box.style.top = `${position.top}px`;
             box.style.transform = 'none';
-        },
-        shadowHost(suffix) {
-            const host = Lib.createElement(document.documentElement, 'div', {
-                id: `${Namespace}-host-${suffix}`
-            });
-            host.style.all = 'initial';
-
-            const shadow = host.attachShadow({ mode: 'open' });
-            shadow.appendChild(Lib.createElement('style', { text: Appearance.css }));
-
-            return { host, shadow };
         }
     };
 
@@ -690,73 +620,132 @@
      * ==================================================================== */
 
     const Crypto = (() => {
+        const rounds = 600000;
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder();
+
+        const defaultSecret = Lib.getFingerprint({
+            namespace: Namespace,
+            version: "v1",
+            description: "It-doesn't-offer-true-security. it-merely-ensures-that-the-data-isn't-stored-directly-in-plaintext."
+        });
+
+        const aad = encoder.encode(
+            Lib.getFingerprint({
+                namespace: Namespace,
+                version: "v1",
+                description: `Storage of ${Lib.$domain} domain`
+            })
+        );
+
         const bufToB64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
         const b64ToBuf = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-        const bufToHex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+        const random = size => crypto.getRandomValues(new Uint8Array(size));
 
-        async function deriveKey(passphrase, saltBuf) {
-            const keyMaterial = await crypto.subtle.importKey(
-                'raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']
-            );
-            const key = await crypto.subtle.deriveKey(
-                { name: 'PBKDF2', salt: saltBuf, iterations: 120000, hash: 'SHA-256' },
-                keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
-            );
-            return key;
-        };
-        async function encrypt(plaintext, passphrase) {
-            const salt = crypto.getRandomValues(new Uint8Array(16));
-            const iv = crypto.getRandomValues(new Uint8Array(12));
-            const key = await deriveKey(passphrase, salt);
-            const cipherBuf = await crypto.subtle.encrypt(
-                { name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext)
-            );
+        // 金鑰層：口令 + 網域 → PBKDF2-SHA512 → 64 bytes 主金鑰（口令本身不會被保存或直接使用）
+        // passphrase 為 null 時使用預設口令，只做混淆，不做慢速雜湊
+        async function master(passphrase, saltB64) {
+            if (!crypto.subtle) throw new Error('此頁面不支援 Web Crypto（需 HTTPS）');
 
+            const custom = passphrase != null;
+            const secret = custom ? passphrase.normalize('NFKC') : defaultSecret;
+            const material = await crypto.subtle.importKey(
+                'raw', encoder.encode(`${Lib.$domain}\0${secret}`), 'PBKDF2', false, ['deriveBits']
+            );
+            const bits = await crypto.subtle.deriveBits(
+                { name: 'PBKDF2', salt: b64ToBuf(saltB64), iterations: custom ? rounds : 1, hash: 'SHA-512' },
+                material, 512
+            );
+            return bufToB64(bits);
+        }
+
+        // 子金鑰層：主金鑰 + 每次加密的隨機 nonce → HKDF，一次展開出 AES 金鑰與混淆用的位元流
+        async function subkeys(masterB64, nonceB64, size) {
+            const base = await crypto.subtle.importKey('raw', b64ToBuf(masterB64), 'HKDF', false, ['deriveBits']);
+            const bits = await crypto.subtle.deriveBits(
+                { name: 'HKDF', hash: 'SHA-512', salt: b64ToBuf(nonceB64), info: aad },
+                base, (32 + size * 3) * 8
+            );
+            const bytes = new Uint8Array(bits);
             return {
-                cipher: bufToB64(cipherBuf),
-                salt: bufToB64(salt),
-                iv: bufToB64(iv)
+                key: await crypto.subtle.importKey('raw', bytes.slice(0, 32), 'AES-GCM', false, ['encrypt', 'decrypt']),
+                stream: bytes.slice(32)
             };
-        };
-        async function decrypt(cipherB64, passphrase, saltB64, ivB64) {
-            const salt = b64ToBuf(saltB64);
-            const iv = b64ToBuf(ivB64);
-            const key = await deriveKey(passphrase, salt);
-            const plainBuf = await crypto.subtle.decrypt(
-                { name: 'AES-GCM', iv }, key, b64ToBuf(cipherB64)
+        }
+
+        // 明文層：[帳號長度][密碼長度][帳號][密碼][隨機填充]，補到 64 bytes 的倍數以隱藏長度
+        function pack(account, password) {
+            const acc = encoder.encode(account);
+            const pw = encoder.encode(password);
+            const size = Math.ceil((4 + acc.length + pw.length) / 64) * 64;
+            if (size > 4096) throw new Error('帳號或密碼過長');
+
+            const out = random(size);
+            const view = new DataView(out.buffer);
+            view.setUint16(0, acc.length);
+            view.setUint16(2, pw.length);
+            out.set(acc, 4);
+            out.set(pw, 4 + acc.length);
+            return out;
+        }
+
+        function unpack(bytes) {
+            const view = new DataView(bytes.buffer);
+            const accLength = view.getUint16(0);
+            const pwLength = view.getUint16(2);
+            return {
+                account: decoder.decode(bytes.subarray(4, 4 + accLength)),
+                password: decoder.decode(bytes.subarray(4 + accLength, 4 + accLength + pwLength))
+            };
+        }
+
+        // 混淆層（古典密碼）：金鑰置換（transposition）+ 位元流 XOR（Vernam 形式）
+        // stream 前 size bytes 用於 XOR，後 2 * size bytes 用於洗牌
+        function mix(data, stream, decode) {
+            const size = data.length;
+            const order = Array.from({ length: size }, (_, i) => i);
+            for (let i = size - 1; i > 0; i--) {
+                const j = ((stream[size + i * 2] << 8) | stream[size + i * 2 + 1]) % (i + 1);
+                [order[i], order[j]] = [order[j], order[i]];
+            }
+
+            const out = new Uint8Array(size);
+            for (let i = 0; i < size; i++) {
+                if (decode) out[order[i]] = data[i] ^ stream[i];
+                else out[i] = data[order[i]] ^ stream[i];
+            }
+            return out;
+        }
+
+        // 加密層：pack → mix → AES-256-GCM（AAD 綁定網域與版本）
+        async function seal(account, password, masterB64) {
+            const nonce = bufToB64(random(16));
+            const iv = random(12);
+            const plain = pack(account, password);
+            const { key, stream } = await subkeys(masterB64, nonce, plain.length);
+            const cipher = await crypto.subtle.encrypt(
+                { name: 'AES-GCM', iv, additionalData: aad }, key, mix(plain, stream, false)
             );
 
-            return new TextDecoder().decode(plainBuf);
-        };
+            return { nonce, iv: bufToB64(iv), data: bufToB64(cipher) };
+        }
+
+        async function open(entry, masterB64) {
+            const cipher = b64ToBuf(entry.data);
+            const { key, stream } = await subkeys(masterB64, entry.nonce, cipher.length - 16);
+            const mixed = new Uint8Array(await crypto.subtle.decrypt(
+                { name: 'AES-GCM', iv: b64ToBuf(entry.iv), additionalData: aad }, key, cipher
+            ));
+
+            return unpack(mix(mixed, stream, true));
+        }
 
         return {
-            async getDefaultPassphrase(hostname) {
-                const data = new TextEncoder().encode(hostname + `::${Namespace}::v1-key::It-doesn't-offer-true-security::it-merely-ensures-that-the-data-isn't-stored-directly-in-plaintext`);
-                const hashBuf = await crypto.subtle.digest('SHA-256', data);
-                return bufToHex(hashBuf);
-            },
-            // 用金鑰加密一組帳密，回傳可直接存進 account entry 的欄位
-            async encryptPair(account, password, passphrase) {
-                const accEnc = await encrypt(account, passphrase);
-                const pwEnc = await encrypt(password, passphrase);
-
-                return {
-                    account: accEnc.cipher,
-                    password: pwEnc.cipher,
-                    encMeta: {
-                        accSalt: accEnc.salt, accIv: accEnc.iv,
-                        pwSalt: pwEnc.salt, pwIv: pwEnc.iv
-                    }
-                };
-            },
-            async decryptPair(entry, passphrase) {
-                const { encMeta } = entry;
-                return {
-                    account: await decrypt(entry.account, passphrase, encMeta.accSalt, encMeta.accIv),
-                    password: await decrypt(entry.password, passphrase, encMeta.pwSalt, encMeta.pwIv)
-                };
-            }
-        }
+            randomSalt: () => bufToB64(random(16)),
+            master,
+            seal,
+            open
+        };
     })();
 
     /* ======================================================================
@@ -766,32 +755,20 @@
     const LoginFields = (() => {
         const passwordInputSelector = "input[type='password']:not([disabled]):not([readonly])";
         const accountInputSelector = "input[type='text'], input[type='email'], input[type='tel']";
-        const accountMetaRegex = /user|acc|mail|login|id|auth|ident|帳號|賬號|用戶|信箱/i;
-        const submitTextRegex = /login|sign|submit|confirm|enter|next|登入|登錄|送出|確定/i;
+        const accountMetaRegex = /user|acc|mail|login|(?:^|[^a-z])id(?:[^a-z]|$)|auth|ident|帳號|賬號|用戶|信箱/i;
+        const submitTextRegex = /\b(?:log\s?in|sign\s?in|submit|continue)\b|登入|登錄|登录|送出|提交|確定|确定/i;
+        const rejectTextRegex = /sign\s?up|register|create|forgot|reset|\bwith\b|google|facebook|apple|github|註冊|注册|忘記|忘记/i;
 
-        function isVisible(element) {
-            return Boolean(element) && element.getClientRects().length > 0;
-        }
-
-        // Lib 的選擇器只支援 Element / Document，ShadowRoot 需走原生 API
-        function query(scope, selector) {
-            const nodeType = scope?.nodeType;
-            return nodeType === 1 || nodeType === 9 ? Lib.$Q(scope, selector) : scope.querySelector(selector);
-        }
-
-        function queryAll(scope, selector) {
-            const nodeType = scope?.nodeType;
-            return nodeType === 1 || nodeType === 9 ? [...Lib.$Qa(scope, selector)] : [...scope.querySelectorAll(selector)];
-        }
+        const isVisible = element => Boolean(element) && element.getClientRects().length > 0;
+        const queryAll = (scope, selector) => [...scope.querySelectorAll(selector)];
 
         function* openShadowRoots(root = document) {
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
             let node = walker.nextNode();
             while (node) {
-                const shadow = node.shadowRoot;
-                if (shadow && !node.id?.startsWith(`${Namespace}-host-`)) {
-                    yield shadow;
-                    yield* openShadowRoots(shadow);
+                if (node.shadowRoot) {
+                    yield node.shadowRoot;
+                    yield* openShadowRoots(node.shadowRoot);
                 }
                 node = walker.nextNode();
             }
@@ -810,11 +787,13 @@
         }
 
         function findSubmitButton(searchScope) {
-            const explicit = query(searchScope, "button[type='submit'], input[type='submit']");
-            if (isVisible(explicit)) return explicit;
+            const label = element => `${element.textContent || element.value || ''} ${element.getAttribute('aria-label') || ''}`;
+            const candidates = queryAll(searchScope, "button, [role='button'], input[type='button'], input[type='submit']")
+                .filter(element => isVisible(element) && !rejectTextRegex.test(label(element)));
 
-            return queryAll(searchScope, "button, [role='button'], input[type='button']")
-                .find(element => isVisible(element) && submitTextRegex.test(element.textContent || element.value || '')) || null;
+            return candidates.find(element => element.matches("[type='submit']"))
+                || candidates.find(element => submitTextRegex.test(label(element)))
+                || null;
         }
 
         function scoreAccountField(input, passwordRect) {
@@ -876,27 +855,12 @@
             beforeSubmit: [350, 900]
         };
 
-        function randomInRange([min, max]) {
-            return min + Math.random() * (max - min);
-        }
+        const randomInRange = ([min, max]) => min + Math.random() * (max - min);
 
         function setNativeValue(element, value) {
-            const prototype = Object.getPrototypeOf(element);
-            const valueSetter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+            const valueSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value')?.set;
             if (valueSetter) valueSetter.call(element, value);
             else element.value = value;
-        }
-
-        function dispatchKeyboardEvent(element, type, key) {
-            element.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true }));
-        }
-
-        function dispatchMouseEvent(element, type, options) {
-            element.dispatchEvent(new MouseEvent(type, options));
-        }
-
-        function dispatchPointerEvent(element, type, options) {
-            element.dispatchEvent(new PointerEvent(type, options));
         }
 
         async function typeText(element, text) {
@@ -910,17 +874,14 @@
 
             let typed = '';
             for (const character of text) {
-                dispatchKeyboardEvent(element, 'keydown', character);
+                const keyEvent = type => element.dispatchEvent(
+                    new KeyboardEvent(type, { key: character, bubbles: true, cancelable: true })
+                );
 
-                let inserted = false;
-                try {
-                    inserted = document.execCommand('insertText', false, character);
-                } catch (error) {
-                    inserted = false;
-                }
+                keyEvent('keydown');
 
                 typed += character;
-                if (!inserted) {
+                if (!document.execCommand('insertText', false, character)) {
                     setNativeValue(element, typed);
                     try {
                         element.setSelectionRange(typed.length, typed.length);
@@ -934,7 +895,7 @@
                     }));
                 }
 
-                dispatchKeyboardEvent(element, 'keyup', character);
+                keyEvent('keyup');
                 await Lib.sleep(randomInRange(typingDelay.perCharacter));
             }
 
@@ -963,30 +924,37 @@
                 screenY: window.screenY + y
             };
             const pointerOptions = { ...mouseOptions, pointerType: 'mouse', isPrimary: true };
+            const fire = (type, init) => {
+                const isPointer = type.startsWith('pointer');
+                element.dispatchEvent(new (isPointer ? PointerEvent : MouseEvent)(
+                    type, { ...(isPointer ? pointerOptions : mouseOptions), ...init }
+                ));
+            };
 
-            dispatchPointerEvent(element, 'pointerover', pointerOptions);
-            dispatchMouseEvent(element, 'mouseover', mouseOptions);
-            dispatchPointerEvent(element, 'pointerenter', { ...pointerOptions, bubbles: false });
-            dispatchMouseEvent(element, 'mouseenter', { ...mouseOptions, bubbles: false });
-            dispatchPointerEvent(element, 'pointermove', pointerOptions);
-            dispatchMouseEvent(element, 'mousemove', mouseOptions);
+            fire('pointerover');
+            fire('mouseover');
+            fire('pointerenter', { bubbles: false });
+            fire('mouseenter', { bubbles: false });
+            fire('pointermove');
+            fire('mousemove');
             await Lib.sleep(randomInRange([30, 90]));
 
-            dispatchPointerEvent(element, 'pointerdown', { ...pointerOptions, buttons: 1 });
-            dispatchMouseEvent(element, 'mousedown', { ...mouseOptions, buttons: 1 });
+            fire('pointerdown', { buttons: 1 });
+            fire('mousedown', { buttons: 1 });
             element.focus?.({ preventScroll: true });
             await Lib.sleep(randomInRange([40, 100]));
 
-            dispatchPointerEvent(element, 'pointerup', { ...pointerOptions, buttons: 0 });
-            dispatchMouseEvent(element, 'mouseup', { ...mouseOptions, buttons: 0 });
+            fire('pointerup', { buttons: 0 });
+            fire('mouseup', { buttons: 0 });
             element.click();
         }
 
-        async function pressEnter(element) {
+        async function submit({ submitButton, passwordField }) {
             await Lib.sleep(randomInRange(typingDelay.beforeSubmit));
+            if (submitButton) return clickElement(submitButton);
 
             ['keydown', 'keypress', 'keyup'].forEach(type => {
-                element.dispatchEvent(new KeyboardEvent(type, {
+                passwordField.dispatchEvent(new KeyboardEvent(type, {
                     key: 'Enter',
                     code: 'Enter',
                     bubbles: true,
@@ -994,20 +962,12 @@
                 }));
             });
 
-            const form = element.closest('form');
-            if (!form) return;
-
-            if (typeof form.requestSubmit === 'function') form.requestSubmit();
-            else form.submit();
+            const form = passwordField.closest('form');
+            if (typeof form?.requestSubmit === 'function') form.requestSubmit();
+            else form?.submit();
         }
 
-        async function submit({ submitButton, passwordField }) {
-            await Lib.sleep(randomInRange(typingDelay.beforeSubmit));
-            if (submitButton) await clickElement(submitButton);
-            else await pressEnter(passwordField);
-        }
-
-        return { typeText, click: clickElement, pressEnter, submit };
+        return { typeText, submit };
     })();
 
     /* ======================================================================
@@ -1015,25 +975,27 @@
      * ==================================================================== */
 
     const LoginPrompt = (() => {
-        function maskPassword(password) {
-            if (!password) return '';
-            return password.slice(0, Math.min(3, password.length)) + '***';
+        let pasteGuard = null;
+
+        // 複製後只在「使用者真的貼上同一段內容」時才清除剪貼簿
+        // isTrusted 無法被頁面腳本偽造，比對貼上的內容可避免誤清使用者後來複製的其他東西
+        function copyToClipboard(text) {
+            pasteGuard?.abort();
+            GM_setClipboard(text, 'text');
+
+            const guard = pasteGuard = new AbortController();
+            window.addEventListener('paste', event => {
+                if (!event.isTrusted || event.clipboardData?.getData('text') !== text) return;
+
+                guard.abort();
+                setTimeout(() => GM_setClipboard('', 'text'), 200);
+            }, { capture: true, signal: guard.signal });
+
+            setTimeout(() => guard.abort(), 5 * 60 * 1000);
         }
 
-        async function copyToClipboard(text) {
-            try {
-                await navigator.clipboard.writeText(text);
-            } catch (error) {
-                const textarea = Lib.createElement(document.body, 'textarea');
-                textarea.value = text;
-                textarea.select();
-                document.execCommand('copy');
-                textarea.remove();
-            }
-        }
-
-        function showCredentials({ account, password, onFillClick, allowFill, anchor }) {
-            const { host, body, position } = createUI.popup({ suffix: `prompt-${Date.now()}`, title: '🔔 登入資訊提示', width: 280, anchor });
+        function showCredentials({ account, password, onFillClick, anchor }) {
+            const { host, body, position } = createUI.popup({ title: '🔔 登入資訊提示', width: 280, anchor });
 
             const accountRow = Lib.createElement('div', { class: `${Namespace}-row` });
             accountRow.append(
@@ -1043,33 +1005,29 @@
 
             const passwordRow = Lib.createElement('div', { class: `${Namespace}-row` });
             passwordRow.append(
-                Lib.createElement('span', { class: `${Namespace}-mask-value`, text: `密碼：${maskPassword(password)}` }),
+                Lib.createElement('span', { class: `${Namespace}-mask-value`, text: '密碼：●●●●●●●●' }),
                 createUI.button('複製', { onClick: () => copyToClipboard(password) })
             );
 
-            body.append(accountRow, passwordRow);
-
-            if (allowFill) {
-                const buttonRow = Lib.createElement('div', { class: `${Namespace}-btn-row` });
-                buttonRow.appendChild(createUI.button('✍️ 自動填寫', {
-                    variant: 'primary',
-                    onClick: async () => {
-                        try {
-                            await onFillClick();
-                            host.remove();
-                        } catch (error) {
-                            console.error('[AutoLogin] 自動填寫失敗:', error);
-                        }
+            const buttonRow = Lib.createElement('div', { class: `${Namespace}-btn-row` });
+            buttonRow.appendChild(createUI.button('✍️ 自動填寫', {
+                variant: 'primary',
+                onClick: async () => {
+                    try {
+                        await onFillClick();
+                        host.remove();
+                    } catch (error) {
+                        console.error('[AutoLogin] 自動填寫失敗:', error);
                     }
-                }));
-                body.appendChild(buttonRow);
-            }
+                }
+            }));
 
+            body.append(accountRow, passwordRow, buttonRow);
             position();
         }
 
-        function showDecrypt(account, onDecrypted, errorText = '') {
-            const { host, body } = createUI.popup({ suffix: `decrypt-${Date.now()}`, title: '🔐 需要金鑰解密', width: 300 });
+        function showDecrypt(entry, onDecrypted, errorText = '') {
+            const { host, body } = createUI.popup({ title: '🔐 需要金鑰解密', width: 300 });
 
             const errorHint = Lib.createElement('div', {
                 class: `${Namespace}-hint`,
@@ -1082,9 +1040,10 @@
                 if (busy) return;
                 busy = true;
                 try {
-                    const credentials = await Crypto.decryptPair(account, keyField._input.value);
+                    const credentials = await Account.unlock(entry, keyField._input.value);
+                    keyField._input.value = '';
                     host.remove();
-                    await onDecrypted(credentials.account, credentials.password);
+                    await onDecrypted(credentials);
                 } catch (error) {
                     errorHint.textContent = '金鑰錯誤或已失效，請重新輸入';
                     errorHint.style.display = '';
@@ -1092,7 +1051,6 @@
                     busy = false;
                 }
             };
-            const decryptButton = createUI.button('解密', { variant: 'primary', onClick: submit });
 
             keyField._input.on('keydown', event => {
                 if (event.key !== 'Enter' || event.isComposing) return;
@@ -1101,7 +1059,7 @@
             });
 
             const buttonRow = Lib.createElement('div', { class: `${Namespace}-btn-row` });
-            buttonRow.appendChild(decryptButton);
+            buttonRow.appendChild(createUI.button('解密', { variant: 'primary', onClick: submit }));
             body.append(errorHint, keyField, buttonRow);
             keyField._input.focus();
         }
@@ -1130,34 +1088,23 @@
             textarea.value = initialValue || '';
             mount.appendChild(textarea);
 
-            let disposed = false;
-            let loadFailed = false;
             let frame = null;
             let frameWindow = null;
             let editor = null;
             let loadTimer = null;
 
-            const readValue = () => editor ? editor.getValue() : textarea.value;
-
-            function clearLoadTimer() {
-                if (loadTimer === null) return;
-                clearTimeout(loadTimer);
-                loadTimer = null;
-            }
-
             function destroyFrame() {
-                clearLoadTimer();
+                clearTimeout(loadTimer);
                 try { editor?.dispose(); } catch (error) { /* ignore */ }
                 editor = null;
                 frameWindow = null;
-                try { frame?.remove(); } catch (error) { /* ignore */ }
+                frame?.remove();
                 frame = null;
                 mount.classList.remove(`${Namespace}-script-editor-ready`);
             }
 
             function failLoad(message, error) {
-                if (disposed || editor) return;
-                loadFailed = true;
+                if (editor) return;
                 console.warn(message, error || '');
                 destroyFrame();
             }
@@ -1178,17 +1125,17 @@
                 editor.onDidChangeModelContent(() => onChange?.(editor.getValue()));
                 editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => onSave?.(editor.getValue()));
                 editor.focus();
-                clearLoadTimer();
+                clearTimeout(loadTimer);
                 mount.classList.add(`${Namespace}-script-editor-ready`);
             }
 
             function startRequire(editorHost) {
-                if (disposed || loadFailed || editor) return;
+                if (!frameWindow || editor) return;
 
                 try {
                     frameWindow.require.config({ paths: { vs: `${MonacoCdn}/vs` } });
                     frameWindow.require(['vs/editor/editor.main'], () => {
-                        if (disposed || loadFailed) return;
+                        if (!frameWindow) return;
                         try {
                             attachEditor(frameWindow.monaco, editorHost);
                         } catch (error) {
@@ -1201,7 +1148,7 @@
             }
 
             function initFrame() {
-                if (disposed) return;
+                if (!frame) return;
 
                 const doc = frame.contentDocument;
                 frameWindow = frame.contentWindow;
@@ -1232,17 +1179,6 @@
                 );
             }
 
-            function bootMonaco() {
-                frame = Lib.createElement('iframe', {
-                    class: `${Namespace}-script-frame`,
-                    attr: { title: 'JavaScript 編輯器' }
-                });
-                mount.appendChild(frame);
-
-                if (frame.contentDocument?.body) initFrame();
-                else frame.on('load', initFrame, { once: true });
-            }
-
             textarea.on('input', () => onChange?.(textarea.value));
             textarea.on('keydown', event => {
                 if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
@@ -1250,16 +1186,22 @@
                 onSave?.(textarea.value);
             });
 
-            bootMonaco();
+            frame = Lib.createElement('iframe', {
+                class: `${Namespace}-script-frame`,
+                attr: { title: 'JavaScript 編輯器' }
+            });
+            mount.appendChild(frame);
+
+            if (frame.contentDocument?.body) initFrame();
+            else frame.on('load', initFrame, { once: true });
+
             textarea.focus();
 
             return {
-                getValue: readValue,
                 setTheme(isDark) {
                     try { frameWindow?.monaco?.editor.setTheme(isDark ? 'vs-dark' : 'vs'); } catch (error) { /* ignore */ }
                 },
                 dispose() {
-                    disposed = true;
                     textarea.remove();
                     destroyFrame();
                 }
@@ -1278,8 +1220,7 @@
         let observer = null;
 
         function runCustomScript(code, context) {
-            const trimmed = code?.trim();
-            if (!trimmed) return;
+            if (!code?.trim()) return;
 
             const AsyncFunction = Object.getPrototypeOf(async function () { }).constructor;
             try {
@@ -1337,19 +1278,10 @@
             LoginPrompt.showCredentials({
                 account: credentials.account,
                 password: credentials.password,
-                allowFill: true,
                 anchor: liveFields?.passwordField || null,
                 onFillClick: () => fillCredentials(resolveFields(liveFields), credentials, account)
             });
             return Promise.resolve();
-        }
-
-        async function handleDecryptedCredentials(account, fields, accountText, passwordText, options) {
-            try {
-                await presentCredentials(account, fields, { account: accountText, password: passwordText }, options);
-            } catch (error) {
-                console.error('[AutoLogin] 使用解密後的帳密登入失敗:', error);
-            }
         }
 
         async function attempt(options = {}) {
@@ -1365,26 +1297,30 @@
             stop();
 
             try {
-                if (!account.encryptedMode) {
-                    const passphrase = await Crypto.getDefaultPassphrase(Lib.$domain);
-                    const credentials = await Crypto.decryptPair(account, passphrase);
+                let credentials = null;
+                let hint = '';
+
+                if (!account.encryptedMode || account.key) {
+                    try {
+                        credentials = await Account.unlock(account);
+                    } catch (error) {
+                        if (!account.encryptedMode) throw error;
+                        console.warn('[AutoLogin] 保存金鑰失效，改為手動輸入金鑰');
+                        hint = '保存金鑰已失效，請重新輸入金鑰';
+                    }
+                }
+
+                if (credentials) {
                     await presentCredentials(account, fields, credentials, options);
                     return;
                 }
 
-                if (account.saveKey && account.key) {
-                    try {
-                        const credentials = await Crypto.decryptPair(account, account.key);
-                        await presentCredentials(account, fields, credentials, options);
-                        return;
-                    } catch (error) {
-                        console.warn('[AutoLogin] 保存金鑰失效，改為手動輸入金鑰');
-                    }
-                }
-
-                LoginPrompt.showDecrypt(account, (accountText, passwordText) => {
-                    return handleDecryptedCredentials(account, fields, accountText, passwordText, options);
-                }, account.saveKey && account.key ? '保存金鑰已失效，請重新輸入金鑰' : '');
+                LoginPrompt.showDecrypt(
+                    account,
+                    decrypted => presentCredentials(account, fields, decrypted, options)
+                        .catch(error => console.error('[AutoLogin] 使用解密後的帳密登入失敗:', error)),
+                    hint
+                );
             } catch (error) {
                 console.error('[AutoLogin] 登入嘗試失敗:', error);
             } finally {
@@ -1433,254 +1369,115 @@
      * 帳號管理面板
      * ==================================================================== */
 
-    function createAccountPanel() {
-        let state = null;
-        let opening = false;
-
-        function bindPointerGesture(element, { onStart, onMove, onEnd, capture = true } = {}) {
-            let active = false;
-
-            element.on('pointerdown', event => {
-                if (onStart?.(event) === false) return;
-                active = true;
-                if (capture) element.setPointerCapture(event.pointerId);
-            });
-
-            element.on('pointermove', event => {
-                if (active) onMove?.(event);
-            });
-
-            ['pointerup', 'pointercancel'].forEach(type => {
-                element.on(type, event => {
-                    if (!active) return;
-                    active = false;
-                    onEnd?.(event);
-                });
-            });
-        }
-
-        function makeDraggable(panelElement, handleElement, onDragEnd) {
-            let startX = 0;
-            let startY = 0;
-            let startLeft = 0;
-            let startTop = 0;
-
-            bindPointerGesture(handleElement, {
-                onStart(event) {
-                    if (event.target.closest(`.${Namespace}-close-btn`)) return false;
-
-                    const rect = panelElement.getBoundingClientRect();
-                    startX = event.clientX;
-                    startY = event.clientY;
-                    startLeft = rect.left;
-                    startTop = rect.top;
-
-                    panelElement.style.transform = 'none';
-                    panelElement.style.left = `${startLeft}px`;
-                    panelElement.style.top = `${startTop}px`;
-                    return true;
-                },
-                onMove(event) {
-                    const nextLeft = startLeft + event.clientX - startX;
-                    const nextTop = startTop + event.clientY - startY;
-                    const maxLeft = window.innerWidth - 40;
-                    const maxTop = window.innerHeight - 40;
-
-                    panelElement.style.left = `${Math.min(Math.max(nextLeft, -panelElement.offsetWidth + 60), maxLeft)}px`;
-                    panelElement.style.top = `${Math.min(Math.max(nextTop, 0), maxTop)}px`;
-                },
-                onEnd() {
-                    const left = parseFloat(panelElement.style.left);
-                    const top = parseFloat(panelElement.style.top);
-                    onDragEnd?.({
-                        left: Number.isFinite(left) ? left : null,
-                        top: Number.isFinite(top) ? top : null
-                    });
-                }
-            });
-        }
-
-        function makeResizable(panelElement, handleElement, onResizeEnd) {
-            let startX = 0;
-            let startY = 0;
-            let startWidth = 0;
-            let startHeight = 0;
-
-            bindPointerGesture(handleElement, {
-                onStart(event) {
-                    const rect = panelElement.getBoundingClientRect();
-                    startX = event.clientX;
-                    startY = event.clientY;
-                    startWidth = rect.width;
-                    startHeight = rect.height;
-                    event.stopPropagation();
-                    return true;
-                },
-                onMove(event) {
-                    const nextWidth = Math.max(360, startWidth + event.clientX - startX);
-                    const nextHeight = Math.max(220, startHeight + event.clientY - startY);
-                    panelElement.style.setProperty(`--${Namespace}-panel-w`, `${nextWidth}px`);
-                    panelElement.style.maxHeight = `${nextHeight}px`;
-                },
-                onEnd() {
-                    onResizeEnd?.({ width: panelElement.offsetWidth, height: panelElement.offsetHeight });
-                }
-            });
-        }
-
-        async function loadAccount() {
-            return (await Account.read())
-                || { ...Account.template(), url: Account.currentUrl(), _locked: false };
-        }
+    const AccountPanel = (() => {
+        let active = false;
 
         async function open() {
-            if (state) {
-                state.panelElement.style.display = 'flex';
-                return;
-            }
-            if (opening) return;
+            if (active) return;
+            active = true;
 
-            opening = true;
+            let host = null;
             try {
-                let panelElement = null;
-                const { host, shadow, handle } = createUI.frame({
-                    suffix: 'panel',
-                    title: '🔐 帳號管理面板',
-                    onClose: () => { if (panelElement) panelElement.style.display = 'none'; }
-                });
                 const styleConfig = Appearance.load();
-                const current = await loadAccount();
-                const homeRefs = {
-                    container: null,
-                    accountInput: null,
-                    passwordInput: null,
-                    keyInput: null,
-                    keyWrap: null
-                };
+                const current = (await Account.read())
+                    || { ...Account.template(), url: Account.currentUrl(), _locked: false };
 
-                let advancedEditorHandle = null;
-                let showAdvancedEditor = null;
-                let refreshSettingsStatus = null;
-                let syncSettingsUI = null;
+                let accountInput = null;
+                let passwordInput = null;
+                let keyInput = null;
+                let keyWrap = null;
+                let editor = null;
+                let showEditor = null;
 
-                function readPlainCredentials() {
-                    return {
-                        account: (homeRefs.accountInput?.value ?? '').trim(),
-                        password: homeRefs.passwordInput?.value ?? ''
-                    };
-                }
+                const frame = createUI.frame({ title: '🔐 帳號管理面板', onClose: close });
+                host = frame.host;
 
-                function applyBehaviorSettings() {
-                    Account.updateConfig({
-                        mode: current.mode,
-                        autoLoginAfterFill: current.autoLoginAfterFill
-                    });
-                    refreshSettingsStatus?.();
+                // 關閉即銷毀：移除所有元素並清掉記憶體中的明文與金鑰
+                function close() {
+                    editor?.dispose();
+                    Object.assign(current, { account: '', password: '', key: null });
+                    host.remove();
+                    active = false;
                 }
 
                 async function persistAccount() {
-                    const { account, password } = readPlainCredentials();
+                    const account = accountInput.value.trim();
+                    const password = passwordInput.value;
                     if (!account || !password) {
-                        alert('請先輸入帳號與密碼再保存');
+                        createUI.toast('請先輸入帳號與密碼再保存', { error: true });
                         return;
                     }
 
-                    const keyInput = (homeRefs.keyInput?.value || '').trim();
-                    const encryptedMode = Boolean(keyInput);
-                    const saveKey = encryptedMode && current.saveKey;
-
-                    const data = {
-                        url: current.url || Account.currentUrl(),
-                        encryptedMode,
-                        saveKey,
-                        key: keyInput || null,
-                        mode: current.mode,
-                        autoLoginAfterFill: current.autoLoginAfterFill,
-                        customLoginScript: current.customLoginScript
-                    };
+                    const passphrase = keyInput?.value || '';
+                    if (current.encryptedMode && !passphrase && !current.key) {
+                        createUI.toast('已啟用自訂加密，請輸入金鑰', { error: true });
+                        return;
+                    }
 
                     try {
-                        await Account.write(data, account, password);
+                        await Account.write({
+                            url: current.url,
+                            encryptedMode: current.encryptedMode,
+                            saveKey: current.encryptedMode && current.saveKey,
+                            salt: current.salt,
+                            key: current.key,
+                            mode: current.mode,
+                            autoLoginAfterFill: current.autoLoginAfterFill,
+                            customLoginScript: current.customLoginScript
+                        }, account, password, passphrase);
                     } catch (error) {
-                        console.error('[AutoLogin] 加密帳號資料失敗:', error);
-                        alert('加密失敗，此頁面可能不支援 Web Crypto（需 HTTPS）');
+                        console.error('[AutoLogin] 保存帳號失敗:', error);
+                        createUI.toast(`保存失敗：${error.message}`, { error: true });
                         return;
                     }
 
-                    Object.assign(current, data, { account, password, _locked: false });
-                    syncSettingsUI?.();
-                    renderHome(homeRefs.container);
+                    close();
+                    createUI.toast('已保存此帳號設定');
                     LoginFlow.afterSave();
-
-                    alert('已保存此帳號設定');
                 }
 
                 function saveCustomScript(script) {
                     current.customLoginScript = script;
-                    if (Account.updateConfig({ customLoginScript: script })) {
-                        alert('已保存腳本');
-                        return;
-                    }
-
-                    alert('尚未保存帳號，腳本會在主頁保存帳號時一併寫入');
+                    createUI.toast(Account.updateConfig({ customLoginScript: script })
+                        ? '已保存腳本'
+                        : '尚未保存帳號，腳本會在主頁保存帳號時一併寫入');
                 }
 
                 function renderKeySection() {
-                    const keyWrap = homeRefs.keyWrap;
-                    if (!keyWrap) return;
-
                     keyWrap.innerHTML = '';
-                    homeRefs.keyInput = null;
+                    keyInput = null;
                     if (!current.encryptedMode) return;
 
                     const keyField = createUI.textInput({
                         label: '自訂加密金鑰',
                         type: 'password',
-                        placeholder: '輸入金鑰以加密 / 解密'
+                        placeholder: current.key ? '🔑 已保存金鑰（留空沿用，輸入則更換）' : '輸入金鑰以加密 / 解密'
                     });
-                    keyField._input.value = current.key || '';
-                    homeRefs.keyInput = keyField._input;
+                    keyInput = keyField._input;
                     keyWrap.appendChild(keyField);
 
                     if (!current._locked) return;
 
                     const decryptButton = createUI.button('解密', {
                         onClick: async () => {
-                            const decrypted = await Account.read(keyField._input.value);
+                            const decrypted = await Account.read(keyInput.value);
                             if (!decrypted || decrypted._locked) {
-                                alert('金鑰錯誤或已失效，請重新輸入');
+                                createUI.toast('金鑰錯誤或已失效，請重新輸入', { error: true });
                                 return;
                             }
 
-                            homeRefs.accountInput.value = decrypted.account;
-                            homeRefs.passwordInput.value = decrypted.password;
-                            current.account = decrypted.account;
-                            current.password = decrypted.password;
+                            accountInput.value = decrypted.account;
+                            passwordInput.value = decrypted.password;
                             current._locked = false;
                             decryptButton.remove();
-                            alert('解密成功，已帶入表單');
+                            createUI.toast('解密成功，已帶入表單');
                         }
                     });
                     keyWrap.appendChild(decryptButton);
                 }
 
-                function deleteCurrentAccount() {
-                    if (!confirm('確定要刪除這組帳號設定？')) return;
-
-                    Account.remove();
-                    LoginFlow.stop();
-                    advancedEditorHandle?.dispose();
-                    advancedEditorHandle = null;
-                    host.remove();
-                    state = null;
-                    alert('已刪除');
-                }
-
                 /* ---------------- 主頁 ---------------- */
                 function renderHome(container) {
-                    container.innerHTML = '';
-                    homeRefs.container = container;
-
                     container.appendChild(Lib.createElement('div', {
                         class: `${Namespace}-hint`,
                         text: `目前網址：${location.hostname}${location.pathname}`
@@ -1688,32 +1485,27 @@
 
                     const accountField = createUI.textInput({
                         label: '帳號',
-                        value: current.account || '',
-                        placeholder: current._locked ? '🔒 已加密' : '',
-                        onInput: value => current.account = value
+                        value: current.account,
+                        placeholder: current._locked ? '🔒 已加密' : ''
                     });
-                    homeRefs.accountInput = accountField._input;
+                    accountInput = accountField._input;
 
-                    let passwordVisible = false;
                     const passwordField = createUI.textInput({
                         label: '密碼',
                         type: 'password',
-                        value: current.password || '',
+                        value: current.password,
                         placeholder: current._locked ? '🔒 已加密' : '',
-                        onInput: value => current.password = value,
                         iconBtn: {
                             text: '👁',
                             title: '顯示 / 隱藏密碼',
                             onClick: (button, input) => {
-                                passwordVisible = !passwordVisible;
-                                input.type = passwordVisible ? 'text' : 'password';
+                                input.type = input.type === 'password' ? 'text' : 'password';
                             }
                         }
                     });
-                    homeRefs.passwordInput = passwordField._input;
+                    passwordInput = passwordField._input;
 
-                    const keyWrap = Lib.createElement('div');
-                    homeRefs.keyWrap = keyWrap;
+                    keyWrap = Lib.createElement('div');
 
                     container.append(accountField, passwordField);
                     if (current._locked) {
@@ -1721,7 +1513,7 @@
                             class: `${Namespace}-hint`,
                             text: current.encryptedMode
                                 ? '此帳號已加密，請輸入金鑰後按「解密」；或直接輸入新的帳號密碼重新保存。'
-                                : '無法解密此帳號資料；請直接輸入新的帳號密碼重新保存。'
+                                : '無法解密此帳號資料，請直接輸入新的帳號密碼重新保存。'
                         }));
                     }
                     container.appendChild(keyWrap);
@@ -1730,23 +1522,44 @@
                     const buttonRow = Lib.createElement('div', { class: `${Namespace}-btn-row` });
                     buttonRow.appendChild(createUI.button('💾 保存', { variant: 'primary', onClick: persistAccount }));
                     if (Account.getStored()) {
-                        buttonRow.appendChild(createUI.button('刪除', { variant: 'danger', onClick: deleteCurrentAccount }));
+                        let armed = false;
+                        const deleteButton = createUI.button('刪除', {
+                            variant: 'danger',
+                            onClick: () => {
+                                if (!armed) {
+                                    armed = true;
+                                    deleteButton.textContent = '再按一次確認刪除';
+                                    setTimeout(() => {
+                                        armed = false;
+                                        deleteButton.textContent = '刪除';
+                                    }, 3000);
+                                    return;
+                                }
+
+                                Account.remove();
+                                LoginFlow.stop();
+                                close();
+                                createUI.toast('已刪除');
+                            }
+                        });
+                        buttonRow.appendChild(deleteButton);
                     }
                     container.appendChild(buttonRow);
                 }
 
                 /* ---------------- 功能設置 ---------------- */
                 function renderSettings(container) {
-                    container.innerHTML = '';
-
-                    const statusHint = Lib.createElement('div', { class: `${Namespace}-hint` });
-                    refreshSettingsStatus = () => {
-                        statusHint.textContent = Account.getStored()
+                    container.appendChild(Lib.createElement('div', {
+                        class: `${Namespace}-hint`,
+                        text: Account.getStored()
                             ? '設定修改後會立即套用'
-                            : '尚未保存帳號，以下設定會在保存帳號時一併寫入';
-                    };
-                    refreshSettingsStatus();
-                    container.appendChild(statusHint);
+                            : '尚未保存帳號，以下設定會在保存帳號時一併寫入'
+                    }));
+
+                    const applyBehaviorSettings = () => Account.updateConfig({
+                        mode: current.mode,
+                        autoLoginAfterFill: current.autoLoginAfterFill
+                    });
 
                     const modeGroup = createUI.radioGroup({
                         name: `${Namespace}-mode`,
@@ -1758,12 +1571,10 @@
                             applyBehaviorSettings();
                         }
                     });
-
-                    const modeField = createUI.field({
+                    container.appendChild(createUI.field({
                         label: '偵測到登入欄位時的行為（二選一）',
                         control: modeGroup
-                    });
-                    container.appendChild(modeField);
+                    }));
 
                     const autoLoginSwitch = createUI.switch({
                         checked: current.autoLoginAfterFill,
@@ -1807,20 +1618,10 @@
                                 current.saveKey = false;
                                 saveKeySwitch._input.checked = false;
                             }
-                            refreshAutoLoginState();
                             refreshSaveKeyRow();
                             renderKeySection();
                         }
                     });
-
-                    syncSettingsUI = () => {
-                        modeGroup._setValue(current.mode);
-                        autoLoginSwitch._input.checked = current.autoLoginAfterFill;
-                        encryptionSwitch._input.checked = current.encryptedMode;
-                        saveKeySwitch._input.checked = current.saveKey;
-                        refreshAutoLoginState();
-                        refreshSaveKeyRow();
-                    };
 
                     container.appendChild(Lib.createElement('hr', {
                         style: `border-color: var(--${Namespace}-border); opacity: .4; margin: 14px 0;`
@@ -1842,8 +1643,6 @@
 
                 /* ---------------- 自訂腳本 ---------------- */
                 function renderAdvanced(container) {
-                    container.innerHTML = '';
-
                     container.appendChild(Lib.createElement('div', {
                         class: `${Namespace}-hint`,
                         text: '腳本會在自動填入（含自動點擊登入）之後執行，用來處理額外的機器人驗證或登入提問\n內容以 async function 執行'
@@ -1859,9 +1658,8 @@
                     }));
                     container.appendChild(buttonRow);
 
-                    showAdvancedEditor = () => {
-                        if (advancedEditorHandle) return;
-                        advancedEditorHandle = ScriptEditor.create(editorMount, {
+                    showEditor = () => {
+                        editor ??= ScriptEditor.create(editorMount, {
                             initialValue: current.customLoginScript,
                             dark: styleConfig.theme.mode === 'dark',
                             onChange: value => current.customLoginScript = value,
@@ -1882,16 +1680,11 @@
                             styleConfig.theme.mode = value === 'custom' ? 'custom' : 'light';
                             Appearance.saveTheme(styleConfig.theme);
                             Appearance.apply(host, styleConfig.theme);
-                            advancedEditorHandle?.setTheme(styleConfig.theme.mode === 'dark');
+                            editor?.setTheme(false);
                             renderMenu(container);
                         }
                     });
-
-                    const themeField = createUI.field({
-                        label: '主題模式',
-                        control: themeGroup
-                    });
-                    container.appendChild(themeField);
+                    container.appendChild(createUI.field({ label: '主題模式', control: themeGroup }));
 
                     if (styleConfig.theme.mode !== 'custom') {
                         const darkSwitch = createUI.switch({
@@ -1900,7 +1693,7 @@
                                 styleConfig.theme.mode = value ? 'dark' : 'light';
                                 Appearance.saveTheme(styleConfig.theme);
                                 Appearance.apply(host, styleConfig.theme);
-                                advancedEditorHandle?.setTheme(value);
+                                editor?.setTheme(value);
                             }
                         });
                         container.appendChild(createUI.row({ label: '暗黑模式', control: darkSwitch }));
@@ -1931,10 +1724,10 @@
                 }
 
                 const tabs = createUI.tabs([
-                    { key: 'home', label: '主頁', render: renderHome },
-                    { key: 'settings', label: '功能設置', render: renderSettings, onShow: () => { syncSettingsUI?.(); refreshSettingsStatus?.(); } },
-                    { key: 'advanced', label: '自訂腳本', render: renderAdvanced, onShow: () => showAdvancedEditor?.() },
-                    { key: 'menu', label: '菜單設置', render: renderMenu }
+                    { label: '主頁', render: renderHome },
+                    { label: '功能設置', render: renderSettings },
+                    { label: '自訂腳本', render: renderAdvanced, onShow: () => showEditor?.() },
+                    { label: '菜單設置', render: renderMenu }
                 ]);
 
                 const resizeHandle = Lib.createElement('div', {
@@ -1942,47 +1735,56 @@
                     html: '<svg viewBox="0 0 16 16"><path d="M16 16H10L16 10Z" fill="currentColor"/><path d="M16 8L8 16" stroke="currentColor" stroke-width="1.2"/></svg>'
                 });
 
-                panelElement = Lib.createElement('div', { class: `${Namespace}-panel` });
-                panelElement.append(handle, tabs, resizeHandle);
+                const panelElement = Lib.createElement('div', { class: `${Namespace}-panel` });
+                panelElement.append(frame.handle, tabs, resizeHandle);
 
-                if (styleConfig.panel.w) {
-                    panelElement.style.setProperty(`--${Namespace}-panel-w`, `${styleConfig.panel.w}px`);
-                }
-                if (styleConfig.panel.h) {
-                    panelElement.style.maxHeight = `${styleConfig.panel.h}px`;
-                }
-                if (styleConfig.panel.x !== null) {
-                    panelElement.style.left = `${styleConfig.panel.x}px`;
+                const { x, y, w, h } = styleConfig.panel;
+                panelElement.style.setProperty(`--${Namespace}-panel-w`, `${w}px`);
+                if (h) panelElement.style.maxHeight = `${h}px`;
+                if (x !== null) {
+                    panelElement.style.left = `${Math.min(Math.max(x, 0), window.innerWidth - 60)}px`;
                     panelElement.style.transform = 'none';
                 }
-                if (styleConfig.panel.y !== null) {
-                    panelElement.style.top = `${styleConfig.panel.y}px`;
+                if (y !== null) {
+                    panelElement.style.top = `${Math.min(Math.max(y, 0), window.innerHeight - 40)}px`;
                 }
 
-                Appearance.apply(host, styleConfig.theme);
-                shadow.appendChild(panelElement);
+                frame.shadow.appendChild(panelElement);
 
-                makeDraggable(panelElement, handle, ({ left, top }) => {
-                    styleConfig.panel = { ...styleConfig.panel, x: left, y: top };
-                    Appearance.savePosition(left, top);
-                });
-                makeResizable(panelElement, resizeHandle, ({ width, height }) => {
-                    styleConfig.panel = { ...styleConfig.panel, w: width, h: height };
-                    Appearance.saveSize(width, height);
+                createUI.makeDraggable(panelElement, frame.handle, ({ left, top }) => {
+                    Object.assign(styleConfig.panel, { x: left, y: top });
+                    Appearance.savePanel(styleConfig.panel);
                 });
 
-                state = { host, panelElement };
+                let resizeStart = null;
+                resizeHandle.on('pointerdown', event => {
+                    event.stopPropagation();
+                    const rect = panelElement.getBoundingClientRect();
+                    resizeStart = { x: event.clientX - rect.width, y: event.clientY - rect.height };
+                    resizeHandle.setPointerCapture(event.pointerId);
+                });
+                resizeHandle.on('pointermove', event => {
+                    if (!resizeStart) return;
+                    panelElement.style.setProperty(`--${Namespace}-panel-w`, `${Math.max(360, event.clientX - resizeStart.x)}px`);
+                    panelElement.style.maxHeight = `${Math.max(220, event.clientY - resizeStart.y)}px`;
+                });
+                ['pointerup', 'pointercancel'].forEach(type => {
+                    resizeHandle.on(type, () => {
+                        if (!resizeStart) return;
+                        resizeStart = null;
+                        Object.assign(styleConfig.panel, { w: panelElement.offsetWidth, h: panelElement.offsetHeight });
+                        Appearance.savePanel(styleConfig.panel);
+                    });
+                });
             } catch (error) {
                 console.error('[AutoLogin] 建立帳號管理面板失敗:', error);
-            } finally {
-                opening = false;
+                host?.remove();
+                active = false;
             }
         }
 
         return { open };
-    }
-
-    const AccountPanel = createAccountPanel();
+    })();
 
     /* ======================================================================
      * 啟動
