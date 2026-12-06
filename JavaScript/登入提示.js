@@ -979,7 +979,7 @@
 
         // 複製後只在「使用者真的貼上同一段內容」時才清除剪貼簿
         // isTrusted 無法被頁面腳本偽造，比對貼上的內容可避免誤清使用者後來複製的其他東西
-        function copyToClipboard(text) {
+        function copyToClipboard(text, onPasted) {
             pasteGuard?.abort();
             GM_setClipboard(text, 'text');
 
@@ -989,6 +989,7 @@
 
                 guard.abort();
                 setTimeout(() => GM_setClipboard('', 'text'), 200);
+                onPasted?.();
             }, { capture: true, signal: guard.signal });
 
             setTimeout(() => guard.abort(), 5 * 60 * 1000);
@@ -997,16 +998,27 @@
         function showCredentials({ account, password, onFillClick, anchor }) {
             const { host, body, position } = createUI.popup({ title: '🔔 登入資訊提示', width: 280, anchor });
 
+            let pasted = new Set();
+            const copy = (kind, text) => copyToClipboard(text, () => {
+                pasted.add(kind);
+
+                // 並不會準確判斷貼上的位置是否至確, 貼上兩次後自動關閉提示窗口
+                if (pasted.size === 2) {
+                    pasted = null;
+                    host.remove();
+                }
+            });
+
             const accountRow = Lib.createElement('div', { class: `${Namespace}-row` });
             accountRow.append(
                 Lib.createElement('span', { text: `帳號：${account}` }),
-                createUI.button('複製', { onClick: () => copyToClipboard(account) })
+                createUI.button('複製', { onClick: () => copy('account', account) })
             );
 
             const passwordRow = Lib.createElement('div', { class: `${Namespace}-row` });
             passwordRow.append(
                 Lib.createElement('span', { class: `${Namespace}-mask-value`, text: '密碼：●●●●●●●●' }),
-                createUI.button('複製', { onClick: () => copyToClipboard(password) })
+                createUI.button('複製', { onClick: () => copy('password', password) })
             );
 
             const buttonRow = Lib.createElement('div', { class: `${Namespace}-btn-row` });
