@@ -18,7 +18,7 @@
 // @supportURL   https://github.com/Canaan-HS/MonkeyScript/issues
 // @icon         https://cdn-icons-png.flaticon.com/512/7960/7960597.png
 
-// @require      https://update.greasyfork.org/scripts/487608/1909139/SyntaxLite_min.js
+// @require      https://update.greasyfork.org/scripts/487608/1983254/SyntaxLite_min.js
 
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -30,338 +30,471 @@
 // @run-at       document-end
 // ==/UserScript==
 
-(function () {
-    class AutoLogin {
-        constructor() {
+(() => {
+    const Namespace = 'chs';
+
+    /* ======================================================================
+     * 儲存
+     * ==================================================================== */
+
+    const KeyVault = {
+        storageKey() {
+            return `${Lib.$domain}-key`;
+        },
+        get() {
+            return Lib.getV(this.storageKey(), null) || null;
+        },
+        set(passphrase) {
+            Lib.setV(this.storageKey(), passphrase);
+        },
+        remove() {
+            Lib.delV(this.storageKey());
+        }
+    };
+
+    // 一個網域只保存一組帳號，儲存鍵直接使用 hostname
+    const Account = {
+        template() {
+            return {
+                url: '', // 儲存時所在頁面的 origin + pathname，用來判斷此帳號的適用範圍
+                account: '',
+                password: '',
+                encryptedMode: false,
+                saveKey: false,
+                encMeta: null, // { accSalt, accIv, pwSalt, pwIv } base64
+                mode: 'autofill', // 'autofill' | 'autoprompt'
+                autoLoginAfterFill: false,
+                customLoginScript: ''
+            };
+        },
+        currentUrl() {
             const url = new URL(Lib.$url);
-            this.URL = (url.origin + url.pathname).toLowerCase();
-            this.loginInfo = Lib.getV(Lib.$domain, {});
+            return (url.origin + url.pathname).toLowerCase();
+        },
+        getStored() {
+            const data = Lib.getV(Lib.$domain, null);
+            return data?.url ? data : null;
+        },
+        get() {
+            const data = Account.getStored();
+            if (!data) return null;
 
-            this.observer = null;
-            this.loginInProgress = false;
+            return Account.currentUrl().startsWith(data.url) ? data : null;
+        },
+        save(data) {
+            Lib.setV(Lib.$domain, data);
+        },
+        updateConfig(patch) {
+            const stored = Account.getStored();
+            if (!stored) return false;
 
-            this.deleteMenu = null;
+            Account.save({ ...stored, ...patch });
+            return true;
+        },
+        remove() {
+            Lib.delV(Lib.$domain);
+            KeyVault.remove();
+        }
+    };
 
-            // 保存資訊模板
-            this.saveTemplate = [
-                "Account", // 帳號
-                "Password", // 密碼
-                "Autologin", // 填寫後是否自動登入
-                "Encrypted", // 後續判斷是否為加密
-                "Operate" // 其餘的操作
-            ];
+    /* ======================================================================
+     * 樣式 / 面板幾何
+     * ==================================================================== */
 
-            // 加解密算法
-            this.algorithm = {
-                _UTF16LE: {
-                    Parse: (str) => CryptoJS.enc.Utf16LE.parse(LZString.compress(str)),
-                    Stringify: (str) => LZString.decompress(CryptoJS.enc.Utf16LE.stringify(str))
-                },
-                _IV: (str) => CryptoJS.RIPEMD160(str).toString(),
-                _SHA3_KEY: (str) => CryptoJS.SHA3(str).toString(),
-                _SHA512_KEY: (str) => CryptoJS.SHA512(str).toString(),
-                encry: function (Content, Password) {
-                    const Text = JSON.stringify(Content);
-                    const IV = this._IV(Password);
-                    const SHA3_Key = this._SHA3_KEY(Password);
-                    const Encrypted_1 = CryptoJS.AES.encrypt(this._UTF16LE.Parse(Text), SHA3_Key, { iv: IV, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Iso97971 }).toString();
-                    const Encrypted_2 = CryptoJS.AES.encrypt(this._UTF16LE.Parse(Encrypted_1), this._SHA512_KEY(IV), { iv: this._IV(SHA3_Key), mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Iso97971 }).toString();
-                    return Encrypted_2;
-                },
-                decrypt: function (Content, Password) {
-                    const IV = this._IV(Password);
-                    const SHA3_Key = this._SHA3_KEY(Password);
-                    const Decrypted_1 = this._UTF16LE.Stringify(CryptoJS.AES.decrypt(Content, this._SHA512_KEY(IV), { iv: this._IV(SHA3_Key), mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Iso97971 }));
-                    const Decrypted_2 = this._UTF16LE.Stringify(CryptoJS.AES.decrypt(Decrypted_1, SHA3_Key, { iv: IV, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Iso97971 }));
-                    return JSON.parse(Decrypted_2);
-                }
+    const Appearance = (() => {
+        const StorageKey = `${Namespace}-style`;
+        const Defaults = {
+            theme: {
+                mode: 'light', // 'light' | 'dark' | 'custom'
+                vars: {}
+            },
+            panel: { x: null, y: null, w: 540, h: null }
+        };
+        const themeVariableKeys = ['bg', 'bg-2', 'fg', 'accent', 'border'];
+
+        const css = `
+            :host {
+                all: initial;
+                --${Namespace}-bg: #ffffff;
+                --${Namespace}-bg-2: #f4f5f7;
+                --${Namespace}-fg: #1f2328;
+                --${Namespace}-fg-muted: #6b7280;
+                --${Namespace}-border: #e2e4e8;
+                --${Namespace}-accent: #3b82f6;
+                --${Namespace}-accent-fg: #ffffff;
+                --${Namespace}-danger: #ef4444;
+                --${Namespace}-radius: 10px;
+                --${Namespace}-shadow: 0 8px 30px rgba(0,0,0,.18);
+                --${Namespace}-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+            }
+            :host([data-theme="dark"]) {
+                --${Namespace}-bg: #1e2126;
+                --${Namespace}-bg-2: #262a31;
+                --${Namespace}-fg: #eef0f2;
+                --${Namespace}-fg-muted: #9aa0a8;
+                --${Namespace}-border: #33373e;
+                --${Namespace}-accent: #5b9bff;
+                --${Namespace}-accent-fg: #0b0d10;
+            }
+            * { box-sizing: border-box; font-family: var(--${Namespace}-font); }
+            .${Namespace}-panel {
+                position: fixed;
+                top: var(--${Namespace}-panel-top, 16vh);
+                left: var(--${Namespace}-panel-left, 50%);
+                transform: var(--${Namespace}-panel-transform, translateX(-50%));
+                width: clamp(360px, var(--${Namespace}-panel-w, 540px), 96vw);
+                max-height: 88vh;
+                background: var(--${Namespace}-bg);
+                color: var(--${Namespace}-fg);
+                border: 1px solid var(--${Namespace}-border);
+                border-radius: var(--${Namespace}-radius);
+                box-shadow: var(--${Namespace}-shadow);
+                z-index: 2147483000;
+                display: flex;
+                flex-direction: column;
+                overflow: hidden;
+                font-size: 13px;
+            }
+            .${Namespace}-handle {
+                cursor: grab;
+                padding: 10px 12px;
+                background: var(--${Namespace}-bg-2);
+                border-bottom: 1px solid var(--${Namespace}-border);
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                user-select: none;
+                touch-action: none;
+            }
+            .${Namespace}-handle:active { cursor: grabbing; }
+            .${Namespace}-title { font-weight: 600; font-size: 13px; }
+            .${Namespace}-close-btn {
+                border: none; background: transparent; color: var(--${Namespace}-fg-muted);
+                cursor: pointer; font-size: 16px; line-height: 1; padding: 2px 6px; border-radius: 6px;
+            }
+            .${Namespace}-close-btn:hover { background: var(--${Namespace}-border); color: var(--${Namespace}-fg); }
+            .${Namespace}-tabs {
+                display: flex;
+                border-bottom: 1px solid var(--${Namespace}-border);
+                overflow-x: auto;
+            }
+            .${Namespace}-tab-btn {
+                flex: 1 0 auto;
+                padding: 9px 10px;
+                text-align: center;
+                border: none; background: transparent; color: var(--${Namespace}-fg-muted);
+                cursor: pointer; font-size: 12.5px; white-space: nowrap;
+                border-bottom: 2px solid transparent;
+            }
+            .${Namespace}-tab-btn.active { color: var(--${Namespace}-accent); border-bottom-color: var(--${Namespace}-accent); font-weight: 600; }
+            .${Namespace}-tab-panel { display: none; padding: 14px; overflow-y: auto; }
+            .${Namespace}-tab-panel.active { display: block; }
+            .${Namespace}-field { margin-bottom: 12px; }
+            .${Namespace}-label { display: block; margin-bottom: 5px; font-size: 12px; color: var(--${Namespace}-fg-muted); }
+            .${Namespace}-input-wrap { position: relative; display: flex; align-items: center; }
+            .${Namespace}-input, .${Namespace}-textarea, .${Namespace}-select {
+                width: 100%; padding: 8px 10px; border: 1px solid var(--${Namespace}-border);
+                border-radius: 8px; background: var(--${Namespace}-bg); color: var(--${Namespace}-fg); font-size: 13px;
+            }
+            .${Namespace}-input:focus, .${Namespace}-textarea:focus, .${Namespace}-select:focus { outline: 2px solid var(--${Namespace}-accent); outline-offset: 1px; }
+            .${Namespace}-textarea { min-height: 90px; font-family: monospace; resize: vertical; }
+            .${Namespace}-icon-btn {
+                position: absolute; right: 6px; border: none; background: transparent;
+                cursor: pointer; color: var(--${Namespace}-fg-muted); padding: 4px; border-radius: 6px; font-size: 13px;
+            }
+            .${Namespace}-icon-btn:hover { background: var(--${Namespace}-border); }
+            .${Namespace}-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+            .${Namespace}-row-label { font-size: 13px; }
+            .${Namespace}-row-desc { font-size: 11.5px; color: var(--${Namespace}-fg-muted); margin-top: 2px; }
+            .${Namespace}-switch { position: relative; width: 38px; height: 22px; flex: none; }
+            .${Namespace}-switch input { opacity: 0; width: 0; height: 0; }
+            .${Namespace}-slider {
+                position: absolute; inset: 0; background: var(--${Namespace}-border); border-radius: 999px;
+                cursor: pointer; transition: .15s;
+            }
+            .${Namespace}-slider::before {
+                content: ''; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px;
+                background: #fff; border-radius: 50%; transition: .15s;
+            }
+            .${Namespace}-switch input:checked + .${Namespace}-slider { background: var(--${Namespace}-accent); }
+            .${Namespace}-switch input:checked + .${Namespace}-slider::before { transform: translateX(16px); }
+            .${Namespace}-btn {
+                padding: 8px 14px; border-radius: 8px; border: 1px solid var(--${Namespace}-border);
+                background: var(--${Namespace}-bg-2); color: var(--${Namespace}-fg); cursor: pointer; font-size: 12.5px; font-weight: 500;
+            }
+            .${Namespace}-btn:hover { filter: brightness(0.97); }
+            .${Namespace}-btn.primary { background: var(--${Namespace}-accent); color: var(--${Namespace}-accent-fg); border-color: var(--${Namespace}-accent); }
+            .${Namespace}-btn.danger { background: transparent; color: var(--${Namespace}-danger); border-color: var(--${Namespace}-danger); }
+            .${Namespace}-btn-row { display: flex; gap: 8px; margin-top: 6px; }
+            .${Namespace}-resize-handle {
+                position: absolute; right: 2px; bottom: 2px; width: 14px; height: 14px; cursor: nwse-resize;
+                opacity: .5;
+            }
+            .${Namespace}-resize-handle svg { width: 100%; height: 100%; }
+            .${Namespace}-radio-group { display: flex; gap: 14px; }
+            .${Namespace}-radio-item { display: flex; align-items: center; gap: 5px; font-size: 12.5px; }
+            .${Namespace}-hint { font-size: 11.5px; color: var(--${Namespace}-fg-muted); line-height: 1.5; margin: 10px; }
+            .${Namespace}-mask-value { font-family: monospace; font-size: 13px; }
+            .${Namespace}-script-editor {
+                position: relative; height: 300px; margin: 0 0 12px; overflow: hidden;
+                background: var(--${Namespace}-bg-2); border: 1px solid var(--${Namespace}-border);
+                border-radius: 8px;
+            }
+            .${Namespace}-script-textarea {
+                position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 12px;
+                border: none; outline: none; resize: none; font-family: Consolas, monospace;
+                font-size: 13px; line-height: 1.5; background: var(--${Namespace}-bg); color: var(--${Namespace}-fg);
+            }
+            .${Namespace}-script-frame {
+                position: absolute; inset: 0; width: 100%; height: 100%; border: 0;
+                opacity: 0; pointer-events: none; background: var(--${Namespace}-bg);
+            }
+            .${Namespace}-script-editor.${Namespace}-script-editor-ready .${Namespace}-script-frame {
+                opacity: 1; pointer-events: auto;
+            }
+            .${Namespace}-script-editor.${Namespace}-script-editor-ready .${Namespace}-script-textarea {
+                display: none;
+            }
+            @media (max-width: 480px) {
+                .${Namespace}-panel { width: 94vw !important; left: 3vw !important; transform: none !important; top: 8px !important; }
+                .${Namespace}-tab-btn { font-size: 11.5px; padding: 8px 6px; }
+            }
+        `;
+
+        function toNumber(value) {
+            if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+            if (typeof value === 'string') {
+                const parsed = Number.parseFloat(value);
+                return Number.isFinite(parsed) ? parsed : null;
+            }
+            return null;
+        }
+
+        function normalizePanel(panel) {
+            const width = toNumber(panel?.w);
+            const height = toNumber(panel?.h);
+            return {
+                x: toNumber(panel?.x),
+                y: toNumber(panel?.y),
+                w: width !== null && width > 0 ? width : Defaults.panel.w,
+                h: height !== null && height > 0 ? height : null
             };
         }
 
-        _simulateUserInput(element, text) {
-            if (element.value === text) return;
-            element.focus();
-            const prototype = Object.getPrototypeOf(element);
-            const valueSetter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+        function cleanPanel(panel) {
+            const cleaned = {};
+            const x = toNumber(panel?.x);
+            const y = toNumber(panel?.y);
+            const width = toNumber(panel?.w);
+            const height = toNumber(panel?.h);
 
-            if (valueSetter) {
-                valueSetter.call(element, text);
-            } else {
-                element.value = text;
+            if (x !== null) cleaned.x = x;
+            if (y !== null) cleaned.y = y;
+            if (width !== null && width > 0) cleaned.w = width;
+            if (height !== null && height > 0) cleaned.h = height;
+
+            if (Object.keys(cleaned).length === 1 && cleaned.w === Defaults.panel.w) {
+                return {};
             }
-
-            element.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
-            element.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
-            element.blur();
+            return cleaned;
         }
 
-        _simulateClick(element) {
-            if (!element || element.disabled) return;
-            const eventOptions = { bubbles: true, cancelable: true };
-            element.dispatchEvent(new MouseEvent('mousedown', eventOptions));
-            element.dispatchEvent(new MouseEvent('mouseup', eventOptions));
-            element.dispatchEvent(new MouseEvent('click', eventOptions));
-            if (element.type === 'submit' && element.form) {
-                element.form.requestSubmit();
+        function updateStored(mutator) {
+            const stored = Lib.getV(StorageKey, {}) || {};
+            const next = { ...stored };
+            mutator(next);
+
+            if (next.panel) {
+                const cleanedPanel = cleanPanel(next.panel);
+                if (Object.keys(cleanedPanel).length) next.panel = cleanedPanel;
+                else delete next.panel;
+            }
+
+            Lib.setV(StorageKey, next);
+        }
+
+        function load() {
+            const stored = Lib.getV(StorageKey, null) || {};
+            const storedTheme = stored.theme || {};
+            return {
+                theme: {
+                    ...Defaults.theme,
+                    ...storedTheme,
+                    vars: { ...(storedTheme.vars || {}) }
+                },
+                panel: normalizePanel(stored.panel)
+            };
+        }
+
+        function apply(hostElement, themeConfig) {
+            themeVariableKeys.forEach(key => hostElement.style.removeProperty(`--${Namespace}-${key}`));
+
+            if (themeConfig.mode === 'dark') hostElement.setAttribute('data-theme', 'dark');
+            else hostElement.removeAttribute('data-theme');
+
+            if (themeConfig.mode === 'custom' && themeConfig.vars) {
+                Object.entries(themeConfig.vars).forEach(([key, value]) => {
+                    hostElement.style.setProperty(`--${Namespace}-${key}`, value);
+                });
             }
         }
 
-        _findSubmitButton(searchScope) {
-            const submitRegex = /login|sign|submit|confirm|enter|next/i;
-            return Lib.$q("button[type='submit'], input[type='submit']", { root: searchScope }) ||
-                [...searchScope.querySelectorAll("button, [role='button']")].find(btn => submitRegex.test(btn.textContent));
+        function saveTheme(themeConfig) {
+            updateStored(style => { style.theme = themeConfig; });
         }
 
-        _findLoginFields() {
-            const passwordField = Lib.$q("input[type='password']:not([disabled]):not([readonly])");
-            if (!passwordField || passwordField.offsetParent === null) return null;
-
-            const loginForm = passwordField.closest('form');
-            const searchScope = loginForm || document.body;
-
-            const highConfidenceField = searchScope.querySelector("input[autocomplete='username'], input[autocomplete='email']");
-            if (highConfidenceField && highConfidenceField.offsetParent !== null) {
-                return { accountField: highConfidenceField, passwordField, submitButton: this._findSubmitButton(searchScope) };
-            }
-
-            const passwordRect = passwordField.getBoundingClientRect();
-            const accountRegex = /user|acc|mail|login|id|auth|ident/i;
-            const candidates = [];
-            const inputs = searchScope.querySelectorAll("input[type='text'], input[type='email'], input[type='tel']");
-
-            inputs.forEach(input => {
-                if (input.offsetParent === null || input.disabled || input.readOnly) return;
-                let score = 0;
-                const id = input.id || '', name = input.name || '', placeholder = input.placeholder || '', ariaLabel = input.ariaLabel || '', type = input.type || '';
-                if (type === 'email') score += 5;
-                if (accountRegex.test(id)) score += 5;
-                if (accountRegex.test(name)) score += 5;
-                if (accountRegex.test(placeholder)) score += 3;
-                if (accountRegex.test(ariaLabel)) score += 3;
-
-                const candidateRect = input.getBoundingClientRect();
-                const verticalDistance = passwordRect.top - candidateRect.bottom;
-                const horizontalOffset = Math.abs((passwordRect.left + passwordRect.width / 2) - (candidateRect.left + candidateRect.width / 2));
-
-                if (verticalDistance >= 0 && verticalDistance < 150 && horizontalOffset < 100) {
-                    score += 15 + ((150 - verticalDistance) / 10) + ((100 - horizontalOffset) / 10);
-                }
-                if (score > 0) candidates.push({ element: input, score });
+        function savePosition(left, top) {
+            updateStored(style => {
+                style.panel = { ...(style.panel || {}), x: left, y: top };
             });
-
-            if (candidates.length === 0) return { passwordField, submitButton: this._findSubmitButton(searchScope) };
-
-            candidates.sort((a, b) => b.score - a.score);
-            return { accountField: candidates[0].element, passwordField, submitButton: this._findSubmitButton(searchScope) };
         }
 
-        _saveAccount() {
-            const save = prompt("輸入以下數據, 請確實按照順序輸入\n帳號, 密碼, 其餘操作");
-            if (!save) return;
+        function saveSize(width, height) {
+            updateStored(style => {
+                style.panel = { ...(style.panel || {}), w: width, h: height };
+            });
+        }
 
-            const data = save.split(/\s*[,|/]\s*/);
-            if (data.length > 1) {
-                const saveBox = {};
+        return { css, load, apply, saveTheme, savePosition, saveSize };
+    })();
 
-                this.saveTemplate.forEach((key, index) => {
-                    let info = data[index] ?? false;
+    /* ======================================================================
+     * UI 基礎元件
+     * ==================================================================== */
 
-                    if (key === "Account" || key === "Password") {
-                        info = this.algorithm.encry(info, `${Lib.$domain}@Default_${key}@`);
-                    } else if (key === "Autologin" && info === "true") {
-                        info = true;
-                    }
+    const createUI = {
+        switch({ checked = false, onChange } = {}) {
+            const input = Lib.createElement('input', { type: 'checkbox' });
+            input.checked = checked;
+            if (onChange) input.addEventListener('change', () => onChange(input.checked));
 
-                    saveBox[key] = info;
+            const label = Lib.createElement('label', { class: `${Namespace}-switch` });
+            label.append(input, Lib.createElement('span', { class: `${Namespace}-slider` }));
+            label._input = input;
+            return label;
+        },
+        row({ label, desc, control }) {
+            const left = Lib.createElement('div');
+            left.appendChild(Lib.createElement('div', { class: `${Namespace}-row-label`, text: label }));
+            if (desc) left.appendChild(Lib.createElement('div', { class: `${Namespace}-row-desc`, text: desc }));
+
+            const row = Lib.createElement('div', { class: `${Namespace}-row` });
+            row.append(left, control);
+            return row;
+        },
+        textInput({ label, type = 'text', value = '', placeholder = '', onInput, iconBtn } = {}) {
+            const input = Lib.createElement('input', { class: `${Namespace}-input`, type, placeholder });
+            input.value = value;
+            if (onInput) input.addEventListener('input', () => onInput(input.value));
+
+            const wrap = Lib.createElement('div', { class: `${Namespace}-input-wrap` });
+            wrap.appendChild(input);
+
+            if (iconBtn) {
+                const button = Lib.createElement('button', {
+                    class: `${Namespace}-icon-btn`,
+                    type: 'button',
+                    title: iconBtn.title || '',
+                    text: iconBtn.text || '👁'
+                });
+                button.addEventListener('click', () => iconBtn.onClick(button, input));
+                wrap.appendChild(button);
+                input.style.paddingRight = '32px';
+            }
+
+            const field = Lib.createElement('div', { class: `${Namespace}-field` });
+            if (label) field.appendChild(Lib.createElement('label', { class: `${Namespace}-label`, text: label }));
+            field.appendChild(wrap);
+            field._input = input;
+            return field;
+        },
+        textArea({ label, value = '', placeholder = '', onInput } = {}) {
+            const textarea = Lib.createElement('textarea', { class: `${Namespace}-textarea`, placeholder });
+            textarea.value = value;
+            if (onInput) textarea.addEventListener('input', () => onInput(textarea.value));
+
+            const field = Lib.createElement('div', { class: `${Namespace}-field` });
+            if (label) field.appendChild(Lib.createElement('label', { class: `${Namespace}-label`, text: label }));
+            field.appendChild(textarea);
+            field._input = textarea;
+            return field;
+        },
+        button(label, { variant = '', onClick } = {}) {
+            const button = Lib.createElement('button', {
+                class: `${Namespace}-btn ${variant}`.trim(),
+                type: 'button',
+                text: label
+            });
+            if (onClick) button.addEventListener('click', onClick);
+            return button;
+        },
+        tabs(tabDefinitions) {
+            const tabBar = Lib.createElement('div', { class: `${Namespace}-tabs` });
+            const tabBody = Lib.createElement('div');
+            const tabPanels = {};
+
+            tabDefinitions.forEach((definition, index) => {
+                const activeClass = index === 0 ? ' active' : '';
+                const button = Lib.createElement('button', {
+                    class: `${Namespace}-tab-btn${activeClass}`,
+                    type: 'button',
+                    text: definition.label
+                });
+                const panel = Lib.createElement('div', { class: `${Namespace}-tab-panel${activeClass}` });
+                definition.render(panel);
+
+                tabPanels[definition.key] = { button, panel };
+                button.addEventListener('click', () => {
+                    Object.values(tabPanels).forEach(item => {
+                        item.button.classList.remove('active');
+                        item.panel.classList.remove('active');
+                    });
+                    button.classList.add('active');
+                    panel.classList.add('active');
+                    definition.onShow?.();
                 });
 
-                // 目前預設都是加密
-                saveBox["Encrypted"] = true;
-
-                setTimeout(() => {
-                    Lib.setV(Lib.$domain, Object.assign({ Url: this.URL }, saveBox));
-                    this._createDeleteMenu();
-                }, 1000);
-            } else {
-                alert("輸入錯誤");
-            }
-        }
-
-        _createDeleteMenu() {
-            this.deleteMenu ??= GM_registerMenuCommand("🚮 刪除登入資訊", () => {
-                Lib.delV(Lib.$domain);
-                GM_unregisterMenuCommand(this.deleteMenu);
-                this.deleteMenu = null;
+                tabBar.appendChild(button);
+                tabBody.appendChild(panel);
             });
-        }
 
-        _attemptLogin() {
-            if (this.loginInProgress) return;
-            this.loginInProgress = true; // 上鎖
-            this.observer && this.observer.disconnect(); // 停止觀察
-
-            const loginFields = this._findLoginFields();
-
-            if (loginFields && loginFields.accountField && loginFields.passwordField) {
-                const { accountField, passwordField, submitButton } = loginFields;
-                let Account = this.loginInfo.Account;
-                let Password = this.loginInfo.Password;
-
-                if (this.loginInfo.Encrypted) {
-                    try {
-                        Account = this.algorithm.decrypt(Account, `${Lib.$domain}@Default_Account@`);
-                        Password = this.algorithm.decrypt(Password, `${Lib.$domain}@Default_Password@`);
-                    } catch (e) {
-                        console.error("解密失敗:", e);
-                        this.loginInProgress = false;
-                        this.observer && this.observer.observe(document.body, { childList: true, subtree: true });
-                        return;
-                    }
-                }
-
-                this._simulateUserInput(accountField, Account);
-                this._simulateUserInput(passwordField, Password);
-
-                if (this.loginInfo.Autologin) {
-                    setTimeout(() => {
-                        this._simulateClick(submitButton);
-                    }, 500);
-                }
-            } else {
-                this.loginInProgress = false; // 如果沒找到欄位，也需要解鎖
-                this.observer && this.observer.observe(document.body, { childList: true, subtree: true });
-            }
-        }
-
-        run() {
-            Lib.regMenu({
-                "📝 添加登入資訊": () => this._saveAccount()
-            })
-
-            const info = this.loginInfo;
-            if (!info?.Url || !this.URL.startsWith(info.Url)) return;
-
-            this._createDeleteMenu();
-
-            // 立即嘗試一次，應對非動態載入的頁面
-            this._attemptLogin();
-
-            // 設置觀察者，應對動態載入的登入表單
-            this.observer = new MutationObserver(Lib.$throttle(() => {
-                this._attemptLogin();
-            }, 1e3));
-
-            this.observer.observe(document.body, { childList: true, subtree: true });
-        }
-    }
-
-    const Login = new AutoLogin();
-    Login.run();
-})();
-
-(() => {
-    /* ======================================================================
-     * 0. 常數 / 預設值
-     * ==================================================================== */
-
-    const namespace = 'CHS';
-    const STORAGE_KEY_ACCOUNTS = 'ual_accounts';
-    const STORAGE_KEY_GLOBAL = 'ual_global';
-
-    const HIDDEN_CONST = 'ual-scr1pt-f1xed-s41t::v1::do-not-rely-on-this-for-real-security';
-
-    const DEFAULT_GLOBAL = {
-        theme: {
-            mode: 'light', // 'light' | 'dark' | 'custom'
-            vars: {}
+            const container = Lib.createElement('div');
+            container.append(tabBar, tabBody);
+            return container;
         },
-        panel: { x: null, y: null, w: 380, h: null }
-    };
+        shadowHost(suffix) {
+            const host = Lib.createElement(document.documentElement, 'div', {
+                id: `${Namespace}-host-${suffix}`
+            });
+            host.style.all = 'initial';
 
-    const DEFAULT_ACCOUNT_FIELDS = () => ({
-        id: '',
-        hostname: '',
-        pathPattern: [], // ['user', null, 'login'] null = 萬用字元
-        account: '',
-        password: '',
-        encryptedMode: false,
-        saveKey: false,
-        encMeta: null, // { salt, iv } base64
-        mode: 'autofill', // 'autofill' | 'autoprompt'
-        autoLoginAfterFill: false,
-        postFillOperation: '',
-        customLoginScript: '',
-        createdAt: 0,
-        updatedAt: 0,
-        lastUsed: 0
-    });
+            const shadow = host.attachShadow({ mode: 'open' });
+            shadow.appendChild(Lib.createElement('style', { text: Appearance.css }));
 
-    /* ======================================================================
-     * 1. Storage 層 (GM_getValue / GM_setValue 封裝，優先同步)
-     * ==================================================================== */
-
-    const Store = {
-        get(key, def) {
-            try {
-                if (typeof GM_getValue === 'function') {
-                    const v = GM_getValue(key, def);
-                    return v === undefined ? def : v;
-                }
-            } catch (e) { /* fallthrough */ }
-            try {
-                const raw = window.localStorage.getItem(namespace + '_fallback_' + key);
-                return raw ? JSON.parse(raw) : def;
-            } catch (e) {
-                return def;
-            }
-        },
-        set(key, value) {
-            try {
-                if (typeof GM_setValue === 'function') {
-                    GM_setValue(key, value);
-                    return;
-                }
-            } catch (e) { /* fallthrough */ }
-            try {
-                window.localStorage.setItem(namespace + '_fallback_' + key, JSON.stringify(value));
-            } catch (e) { /* ignore */ }
-        },
-        getAccounts() {
-            return this.get(STORAGE_KEY_ACCOUNTS, []);
-        },
-        saveAccounts(list) {
-            this.set(STORAGE_KEY_ACCOUNTS, list);
-        },
-        getGlobal() {
-            return Object.assign({}, DEFAULT_GLOBAL, this.get(STORAGE_KEY_GLOBAL, {}));
-        },
-        saveGlobal(g) {
-            this.set(STORAGE_KEY_GLOBAL, g);
+            return { host, shadow };
         }
     };
 
     /* ======================================================================
-     * 2. Crypto 層 (Web Crypto API，全異步：PBKDF2 + AES-GCM)
+     * 加密 Web Crypto API (PBKDF2 + AES-GCM)
      * ==================================================================== */
 
-    function bufToB64(buf) {
-        const bytes = new Uint8Array(buf);
-        let bin = '';
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        return btoa(bin);
-    }
-    function b64ToBuf(b64) {
-        const bin = atob(b64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return bytes.buffer;
-    }
-    function bufToHex(buf) {
-        return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
-    }
+    const Crypto = (() => {
+        function bufToB64(buf) {
+            const bytes = new Uint8Array(buf);
+            let bin = '';
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            return btoa(bin);
+        };
+        function b64ToBuf(b64) {
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return bytes.buffer;
+        };
+        const bufToHex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 
-    const Crypto = {
-        async _deriveKey(passphrase, saltBuf) {
+        async function deriveKey(passphrase, saltBuf) {
             const keyMaterial = await crypto.subtle.importKey(
                 'raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']
             );
@@ -370,1046 +503,1352 @@
                 keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
             );
             return key;
-        },
-
-        // 每個網域推導出的「預設金鑰」(非使用者可見)，僅供混淆用途
-        async getDefaultPassphrase(hostname) {
-            const data = new TextEncoder().encode(hostname + '::' + HIDDEN_CONST);
-            const hashBuf = await crypto.subtle.digest('SHA-256', data);
-            return bufToHex(hashBuf);
-        },
-
-        async encrypt(plaintext, passphrase) {
+        };
+        async function encrypt(plaintext, passphrase) {
             const salt = crypto.getRandomValues(new Uint8Array(16));
             const iv = crypto.getRandomValues(new Uint8Array(12));
-            const key = await this._deriveKey(passphrase, salt);
+            const key = await deriveKey(passphrase, salt);
             const cipherBuf = await crypto.subtle.encrypt(
                 { name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext)
             );
+
             return {
                 cipher: bufToB64(cipherBuf),
                 salt: bufToB64(salt.buffer),
                 iv: bufToB64(iv.buffer)
             };
-        },
-
-        async decrypt(cipherB64, passphrase, saltB64, ivB64) {
+        };
+        async function decrypt(cipherB64, passphrase, saltB64, ivB64) {
             const salt = new Uint8Array(b64ToBuf(saltB64));
             const iv = new Uint8Array(b64ToBuf(ivB64));
-            const key = await this._deriveKey(passphrase, salt);
+            const key = await deriveKey(passphrase, salt);
             const plainBuf = await crypto.subtle.decrypt(
                 { name: 'AES-GCM', iv }, key, b64ToBuf(cipherB64)
             );
+
             return new TextDecoder().decode(plainBuf);
-        }
-    };
+        };
 
-    /* ======================================================================
-     * 3. 帳號加解密輔助（把 account/password 一起處理）
-     * ==================================================================== */
+        return {
+            async getDefaultPassphrase(hostname) {
+                const data = new TextEncoder().encode(hostname + `::${Namespace}::v1-key::It-doesn't-offer-true-security::it-merely-ensures-that-the-data-isn't-stored-directly-in-plaintext`);
+                const hashBuf = await crypto.subtle.digest('SHA-256', data);
+                return bufToHex(hashBuf);
+            },
+            // 用金鑰加密一組帳密，回傳可直接存進 account entry 的欄位
+            async encryptPair(account, password, passphrase) {
+                const accEnc = await encrypt(account, passphrase);
+                const pwEnc = await encrypt(password, passphrase);
 
-    const AccountCrypto = {
-        // 用「金鑰」加密一組帳密，回傳可直接存進 account entry 的欄位
-        async encryptPair(account, password, passphrase) {
-            const accEnc = await Crypto.encrypt(account, passphrase);
-            const pwEnc = await Crypto.encrypt(password, passphrase);
-            return {
-                account: accEnc.cipher,
-                password: pwEnc.cipher,
-                // 帳號與密碼各自有獨立的 salt/iv，統一放進 encMeta
-                encMeta: {
-                    accSalt: accEnc.salt, accIv: accEnc.iv,
-                    pwSalt: pwEnc.salt, pwIv: pwEnc.iv
-                }
-            };
-        },
-        async decryptPair(entry, passphrase) {
-            const { encMeta } = entry;
-            const account = await Crypto.decrypt(entry.account, passphrase, encMeta.accSalt, encMeta.accIv);
-            const password = await Crypto.decrypt(entry.password, passphrase, encMeta.pwSalt, encMeta.pwIv);
-            return { account, password };
-        }
-    };
-
-    /* ======================================================================
-     * 4. 儲存金鑰 (sessionless / localStorage，僅在使用者勾選「保存金鑰」時)
-     * ==================================================================== */
-
-    const KeyVault = {
-        _lsKey(accountId) {
-            return `${namespace}_key_${accountId}`;
-        },
-        save(accountId, passphrase) {
-            try { window.localStorage.setItem(this._lsKey(accountId), passphrase); } catch (e) { /* ignore */ }
-        },
-        load(accountId) {
-            try { return window.localStorage.getItem(this._lsKey(accountId)); } catch (e) { return null; }
-        },
-        remove(accountId) {
-            try { window.localStorage.removeItem(this._lsKey(accountId)); } catch (e) { /* ignore */ }
-        }
-    };
-
-    /* ======================================================================
-     * 5. URL / 路徑比對邏輯
-     * ==================================================================== */
-
-    function isRandomSegment(seg) {
-        if (/^\d{4,}$/.test(seg)) return true; // 純數字 >=4
-        if (/^[0-9a-fA-F]{8,}$/.test(seg) && /[a-fA-F]/.test(seg)) return true; // hex-like >=8
-        if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/i.test(seg)) return true; // uuid
-        if (seg.length >= 12 && /^[a-zA-Z0-9_-]+$/.test(seg)) {
-            // 長字串且非常見英文單字型態（全小寫或首字大寫）視為亂碼
-            if (!/^[a-z]+$/.test(seg) && !/^[A-Z][a-z]+$/.test(seg)) return true;
-        }
-        return false;
-    }
-
-    function tokenizePathForSave(pathname) {
-        return pathname.split('/').filter(s => s.length > 0)
-            .map(seg => (isRandomSegment(seg) ? null : seg));
-    }
-    function tokenizePathRaw(pathname) {
-        return pathname.split('/').filter(s => s.length > 0);
-    }
-    function matchPath(pattern, currentSegs) {
-        if (!pattern) return currentSegs.length === 0;
-        if (pattern.length !== currentSegs.length) return false;
-        for (let i = 0; i < pattern.length; i++) {
-            if (pattern[i] !== null && pattern[i] !== currentSegs[i]) return false;
-        }
-        return true;
-    }
-    function literalCount(pattern) {
-        return (pattern || []).filter(s => s !== null).length;
-    }
-
-    function findAccountForCurrentPage() {
-        const hostname = location.hostname;
-        const all = Store.getAccounts();
-        const sameHost = all.filter(a => a.hostname === hostname);
-        if (sameHost.length === 0) return null;
-        const curSegs = tokenizePathRaw(location.pathname);
-        const matches = sameHost.filter(a => matchPath(a.pathPattern, curSegs));
-        if (matches.length === 0) return null;
-        if (matches.length === 1) return matches[0];
-        matches.sort((a, b) => literalCount(b.pathPattern) - literalCount(a.pathPattern) || (b.lastUsed || 0) - (a.lastUsed || 0));
-        return matches[0];
-    }
-
-    function upsertAccount(entry) {
-        const all = Store.getAccounts();
-        const idx = all.findIndex(a => a.id === entry.id);
-        entry.updatedAt = Date.now();
-        if (idx >= 0) all[idx] = entry; else { entry.createdAt = Date.now(); all.push(entry); }
-        Store.saveAccounts(all);
-    }
-    function deleteAccount(id) {
-        const all = Store.getAccounts().filter(a => a.id !== id);
-        Store.saveAccounts(all);
-        KeyVault.remove(id);
-    }
-    function touchAccount(id) {
-        const all = Store.getAccounts();
-        const idx = all.findIndex(a => a.id === id);
-        if (idx >= 0) { all[idx].lastUsed = Date.now(); Store.saveAccounts(all); }
-    }
-
-    /* ======================================================================
-     * 6. UI 工具框架 (Shadow DOM 元件建構器 + 主題)
-     * ==================================================================== */
-
-    const THEME_CSS = `
-    :host {
-        all: initial;
-        --ual-bg: #ffffff;
-        --ual-bg-2: #f4f5f7;
-        --ual-fg: #1f2328;
-        --ual-fg-muted: #6b7280;
-        --ual-border: #e2e4e8;
-        --ual-accent: #3b82f6;
-        --ual-accent-fg: #ffffff;
-        --ual-danger: #ef4444;
-        --ual-radius: 10px;
-        --ual-shadow: 0 8px 30px rgba(0,0,0,.18);
-        --ual-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
-    }
-    :host([data-theme="dark"]) {
-        --ual-bg: #1e2126;
-        --ual-bg-2: #262a31;
-        --ual-fg: #eef0f2;
-        --ual-fg-muted: #9aa0a8;
-        --ual-border: #33373e;
-        --ual-accent: #5b9bff;
-        --ual-accent-fg: #0b0d10;
-    }
-    * { box-sizing: border-box; font-family: var(--ual-font); }
-    .${namespace}-panel {
-        position: fixed;
-        top: var(--ual-panel-top, 12px);
-        left: var(--ual-panel-left, 50%);
-        transform: var(--ual-panel-transform, translateX(-50%));
-        width: clamp(300px, var(--ual-panel-w, 380px), 96vw);
-        max-height: 88vh;
-        background: var(--ual-bg);
-        color: var(--ual-fg);
-        border: 1px solid var(--ual-border);
-        border-radius: var(--ual-radius);
-        box-shadow: var(--ual-shadow);
-        z-index: 2147483000;
-        display: flex;
-        flex-direction: column;
-        overflow: hidden;
-        font-size: 13px;
-    }
-    .${namespace}-handle {
-        cursor: grab;
-        padding: 10px 12px;
-        background: var(--ual-bg-2);
-        border-bottom: 1px solid var(--ual-border);
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        user-select: none;
-        touch-action: none;
-    }
-    .${namespace}-handle:active { cursor: grabbing; }
-    .${namespace}-title { font-weight: 600; font-size: 13px; }
-    .${namespace}-close-btn {
-        border: none; background: transparent; color: var(--ual-fg-muted);
-        cursor: pointer; font-size: 16px; line-height: 1; padding: 2px 6px; border-radius: 6px;
-    }
-    .${namespace}-close-btn:hover { background: var(--ual-border); color: var(--ual-fg); }
-    .${namespace}-tabs {
-        display: flex;
-        border-bottom: 1px solid var(--ual-border);
-        overflow-x: auto;
-    }
-    .${namespace}-tab-btn {
-        flex: 1 0 auto;
-        padding: 9px 10px;
-        text-align: center;
-        border: none; background: transparent; color: var(--ual-fg-muted);
-        cursor: pointer; font-size: 12.5px; white-space: nowrap;
-        border-bottom: 2px solid transparent;
-    }
-    .${namespace}-tab-btn.active { color: var(--ual-accent); border-bottom-color: var(--ual-accent); font-weight: 600; }
-    .${namespace}-tab-panel { display: none; padding: 14px; overflow-y: auto; }
-    .${namespace}-tab-panel.active { display: block; }
-    .${namespace}-field { margin-bottom: 12px; }
-    .${namespace}-label { display: block; margin-bottom: 5px; font-size: 12px; color: var(--ual-fg-muted); }
-    .${namespace}-input-wrap { position: relative; display: flex; align-items: center; }
-    .${namespace}-input, .${namespace}-textarea, .${namespace}-select {
-        width: 100%; padding: 8px 10px; border: 1px solid var(--ual-border);
-        border-radius: 8px; background: var(--ual-bg); color: var(--ual-fg); font-size: 13px;
-    }
-    .${namespace}-input:focus, .${namespace}-textarea:focus, .${namespace}-select:focus { outline: 2px solid var(--ual-accent); outline-offset: 1px; }
-    .${namespace}-textarea { min-height: 90px; font-family: monospace; resize: vertical; }
-    .${namespace}-icon-btn {
-        position: absolute; right: 6px; border: none; background: transparent;
-        cursor: pointer; color: var(--ual-fg-muted); padding: 4px; border-radius: 6px; font-size: 13px;
-    }
-    .${namespace}-icon-btn:hover { background: var(--ual-border); }
-    .${namespace}-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
-    .${namespace}-row-label { font-size: 13px; }
-    .${namespace}-row-desc { font-size: 11.5px; color: var(--ual-fg-muted); margin-top: 2px; }
-    .${namespace}-switch { position: relative; width: 38px; height: 22px; flex: none; }
-    .${namespace}-switch input { opacity: 0; width: 0; height: 0; }
-    .${namespace}-slider {
-        position: absolute; inset: 0; background: var(--ual-border); border-radius: 999px;
-        cursor: pointer; transition: .15s;
-    }
-    .${namespace}-slider::before {
-        content: ''; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px;
-        background: #fff; border-radius: 50%; transition: .15s;
-    }
-    .${namespace}-switch input:checked + .${namespace}-slider { background: var(--ual-accent); }
-    .${namespace}-switch input:checked + .${namespace}-slider::before { transform: translateX(16px); }
-    .${namespace}-btn {
-        padding: 8px 14px; border-radius: 8px; border: 1px solid var(--ual-border);
-        background: var(--ual-bg-2); color: var(--ual-fg); cursor: pointer; font-size: 12.5px; font-weight: 500;
-    }
-    .${namespace}-btn:hover { filter: brightness(0.97); }
-    .${namespace}-btn.primary { background: var(--ual-accent); color: var(--ual-accent-fg); border-color: var(--ual-accent); }
-    .${namespace}-btn.danger { background: transparent; color: var(--ual-danger); border-color: var(--ual-danger); }
-    .${namespace}-btn-row { display: flex; gap: 8px; margin-top: 6px; }
-    .${namespace}-resize-handle {
-        position: absolute; right: 2px; bottom: 2px; width: 14px; height: 14px; cursor: nwse-resize;
-        opacity: .5;
-    }
-    .${namespace}-resize-handle svg { width: 100%; height: 100%; }
-    .${namespace}-radio-group { display: flex; gap: 14px; }
-    .${namespace}-radio-item { display: flex; align-items: center; gap: 5px; font-size: 12.5px; }
-    .${namespace}-hint { font-size: 11.5px; color: var(--ual-fg-muted); line-height: 1.5; margin-top: 4px; }
-    .${namespace}-mask-value { font-family: monospace; font-size: 13px; }
-    @media (max-width: 480px) {
-        .${namespace}-panel { width: 94vw !important; left: 3vw !important; transform: none !important; top: 8px !important; }
-        .${namespace}-tab-btn { font-size: 11.5px; padding: 8px 6px; }
-    }
-    `;
-
-    function h(tag, attrs = {}, children = []) {
-        const el = document.createElement(tag);
-        for (const [k, v] of Object.entries(attrs || {})) {
-            if (k === 'class') el.className = v;
-            else if (k === 'html') el.innerHTML = v;
-            else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
-            else if (v !== undefined && v !== null) el.setAttribute(k, v);
-        }
-        (Array.isArray(children) ? children : [children]).forEach(c => {
-            if (c === null || c === undefined) return;
-            el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
-        });
-        return el;
-    }
-
-    function createSwitch({ checked = false, onChange } = {}) {
-        const input = h('input', { type: 'checkbox' });
-        input.checked = checked;
-        if (onChange) input.addEventListener('change', () => onChange(input.checked));
-        const label = h('label', { class: `${namespace}-switch` }, [input, h('span', { class: `${namespace}-slider` })]);
-        label._input = input;
-        return label;
-    }
-
-    function createRow({ label, desc, control }) {
-        const left = h('div', {}, [
-            h('div', { class: `${namespace}-row-label` }, label),
-            desc ? h('div', { class: `${namespace}-row-desc` }, desc) : null
-        ]);
-        return h('div', { class: `${namespace}-row` }, [left, control]);
-    }
-
-    function createTextInput({ label, type = 'text', value = '', placeholder = '', onInput, iconBtn } = {}) {
-        const input = h('input', { class: `${namespace}-input`, type, placeholder });
-        input.value = value;
-        if (onInput) input.addEventListener('input', () => onInput(input.value));
-        const wrap = h('div', { class: `${namespace}-input-wrap` }, [input]);
-        if (iconBtn) {
-            const btn = h('button', { class: `${namespace}-icon-btn`, type: 'button', title: iconBtn.title || '' }, iconBtn.text || '👁');
-            btn.addEventListener('click', () => iconBtn.onClick(btn, input));
-            wrap.appendChild(btn);
-            input.style.paddingRight = '32px';
-        }
-        const field = h('div', { class: `${namespace}-field` }, [
-            label ? h('label', { class: `${namespace}-label` }, label) : null,
-            wrap
-        ]);
-        field._input = input;
-        return field;
-    }
-
-    function createTextArea({ label, value = '', placeholder = '', onInput } = {}) {
-        const ta = h('textarea', { class: `${namespace}-textarea`, placeholder });
-        ta.value = value;
-        if (onInput) ta.addEventListener('input', () => onInput(ta.value));
-        const field = h('div', { class: `${namespace}-field` }, [
-            label ? h('label', { class: `${namespace}-label` }, label) : null,
-            ta
-        ]);
-        field._input = ta;
-        return field;
-    }
-
-    function createButton(label, { variant = '', onClick } = {}) {
-        const btn = h('button', { class: `${namespace}-btn ${variant}`.trim(), type: 'button' }, label);
-        if (onClick) btn.addEventListener('click', onClick);
-        return btn;
-    }
-
-    function createTabs(tabDefs) {
-        // tabDefs: [{ key, label, render(container) }]
-        const tabsBar = h('div', { class: `${namespace}-tabs` });
-        const body = h('div', {});
-        const panels = {};
-        tabDefs.forEach((def, i) => {
-            const btn = h('button', { class: `${namespace}-tab-btn` + (i === 0 ? ' active' : ''), type: 'button' }, def.label);
-            const panel = h('div', { class: `${namespace}-tab-panel` + (i === 0 ? ' active' : '') });
-            def.render(panel);
-            panels[def.key] = { btn, panel };
-            btn.addEventListener('click', () => {
-                Object.values(panels).forEach(p => { p.btn.classList.remove('active'); p.panel.classList.remove('active'); });
-                btn.classList.add('active'); panel.classList.add('active');
-            });
-            tabsBar.appendChild(btn);
-            body.appendChild(panel);
-        });
-        return h('div', {}, [tabsBar, body]);
-    }
-
-    /* ---- 拖動 / 拉伸 ---- */
-    function makeDraggable(panelEl, handleEl, onEnd) {
-        let dragging = false, startX, startY, startLeft, startTop;
-        handleEl.addEventListener('pointerdown', (e) => {
-            if (e.target.closest(`.${namespace}-close-btn`)) return;
-            dragging = true;
-            const rect = panelEl.getBoundingClientRect();
-            startX = e.clientX; startY = e.clientY;
-            startLeft = rect.left; startTop = rect.top;
-            panelEl.style.transform = 'none';
-            panelEl.style.left = startLeft + 'px';
-            panelEl.style.top = startTop + 'px';
-            handleEl.setPointerCapture(e.pointerId);
-        });
-        handleEl.addEventListener('pointermove', (e) => {
-            if (!dragging) return;
-            const dx = e.clientX - startX, dy = e.clientY - startY;
-            let newLeft = startLeft + dx, newTop = startTop + dy;
-            const maxLeft = window.innerWidth - 40, maxTop = window.innerHeight - 40;
-            newLeft = Math.min(Math.max(newLeft, -panelEl.offsetWidth + 60), maxLeft);
-            newTop = Math.min(Math.max(newTop, 0), maxTop);
-            panelEl.style.left = newLeft + 'px';
-            panelEl.style.top = newTop + 'px';
-        });
-        ['pointerup', 'pointercancel'].forEach(ev => handleEl.addEventListener(ev, () => {
-            if (!dragging) return;
-            dragging = false;
-            if (onEnd) onEnd({ left: parseFloat(panelEl.style.left), top: parseFloat(panelEl.style.top) });
-        }));
-    }
-    function makeResizable(panelEl, handleEl, onEnd) {
-        let resizing = false, startX, startY, startW, startH;
-        handleEl.addEventListener('pointerdown', (e) => {
-            resizing = true;
-            const rect = panelEl.getBoundingClientRect();
-            startX = e.clientX; startY = e.clientY; startW = rect.width; startH = rect.height;
-            handleEl.setPointerCapture(e.pointerId);
-            e.stopPropagation();
-        });
-        handleEl.addEventListener('pointermove', (e) => {
-            if (!resizing) return;
-            const dw = e.clientX - startX, dh = e.clientY - startY;
-            const newW = Math.max(300, startW + dw);
-            const newH = Math.max(200, startH + dh);
-            panelEl.style.setProperty('--ual-panel-w', newW + 'px');
-            panelEl.style.maxHeight = newH + 'px';
-        });
-        ['pointerup', 'pointercancel'].forEach(ev => handleEl.addEventListener(ev, () => {
-            if (!resizing) return;
-            resizing = false;
-            if (onEnd) onEnd({ w: panelEl.offsetWidth, h: panelEl.offsetHeight });
-        }));
-    }
-
-    function createShadowHost(idSuffix) {
-        const host = document.createElement('div');
-        host.id = `${namespace}-host-${idSuffix}`;
-        host.style.all = 'initial';
-        document.documentElement.appendChild(host);
-        const shadow = host.attachShadow({ mode: 'open' });
-        const style = document.createElement('style');
-        style.textContent = THEME_CSS;
-        shadow.appendChild(style);
-        return { host, shadow };
-    }
-
-    function applyTheme(hostEl, themeConfig) {
-        if (themeConfig.mode === 'dark') hostEl.setAttribute('data-theme', 'dark');
-        else hostEl.removeAttribute('data-theme');
-        if (themeConfig.mode === 'custom' && themeConfig.vars) {
-            Object.entries(themeConfig.vars).forEach(([k, v]) => hostEl.style.setProperty(`--ual-${k}`, v));
-        }
-    }
-
-    /* ======================================================================
-     * 7. 面板元件 (Home / Settings / Advanced / Menu)
-     * ==================================================================== */
-
-    let panelInstance = null;
-
-    function makeAccountId(hostname, pathPattern) {
-        return hostname + '|' + pathPattern.join('/');
-    }
-
-    function openPanel() {
-        if (panelInstance) { panelInstance.panelEl.style.display = 'flex'; return; }
-
-        const { host, shadow } = createShadowHost('panel');
-        const global = Store.getGlobal();
-
-        let current = findAccountForCurrentPage() || Object.assign(
-            DEFAULT_ACCOUNT_FIELDS(),
-            { hostname: location.hostname, pathPattern: tokenizePathForSave(location.pathname) }
-        );
-        current.id = current.id || makeAccountId(current.hostname, current.pathPattern);
-
-        // ---- 頂部把手 ----
-        const closeBtn = h('button', { class: `${namespace}-close-btn`, type: 'button', title: '關閉' }, '✕');
-        closeBtn.addEventListener('click', () => { panelEl.style.display = 'none'; });
-        const handle = h('div', { class: `${namespace}-handle` }, [
-            h('span', { class: `${namespace}-title` }, '🔐 帳號管理面板'),
-            closeBtn
-        ]);
-
-        /* ---------------- Home Tab ---------------- */
-        function renderHome(container) {
-            container.innerHTML = '';
-            const hint = h('div', { class: `${namespace}-hint` }, `目前網址：${location.hostname}${location.pathname}`);
-            const accField = createTextInput({ label: '帳號', value: current.account, onInput: v => current.account = v });
-            let pwVisible = false;
-            const pwField = createTextInput({
-                label: '密碼', type: 'password', value: current.password,
-                onInput: v => current.password = v,
-                iconBtn: {
-                    text: '👁',
-                    title: '顯示/隱藏密碼',
-                    onClick: (btn, input) => {
-                        pwVisible = !pwVisible;
-                        input.type = pwVisible ? 'text' : 'password';
+                return {
+                    account: accEnc.cipher,
+                    password: pwEnc.cipher,
+                    encMeta: {
+                        accSalt: accEnc.salt, accIv: accEnc.iv,
+                        pwSalt: pwEnc.salt, pwIv: pwEnc.iv
                     }
-                }
-            });
-
-            const keyWrap = h('div', {});
-            function renderKeyInputIfNeeded() {
-                keyWrap.innerHTML = '';
-                if (current.encryptedMode) {
-                    const keyField = createTextInput({ label: '自訂加密金鑰', type: 'password', placeholder: '輸入你的金鑰以加密/解密' });
-                    const decryptBtn = createButton('🔓 用此金鑰解密目前資料', {
-                        onClick: async () => {
-                            try {
-                                if (!current.encMeta) { alert('目前尚未有加密資料'); return; }
-                                const { account, password } = await AccountCrypto.decryptPair(current, keyField._input.value);
-                                accField._input.value = account;
-                                pwField._input.value = password;
-                                current.account = account;
-                                current.password = password;
-                                alert('解密成功，已帶入表單');
-                            } catch (e) {
-                                alert('解密失敗，金鑰錯誤或資料已損毀');
-                            }
-                        }
-                    });
-                    keyWrap.appendChild(keyField);
-                    keyWrap.appendChild(decryptBtn);
-                }
-            }
-            renderKeyInputIfNeeded();
-
-            const saveBtn = createButton('💾 保存', {
-                variant: 'primary',
-                onClick: async () => {
-                    current.account = accField._input.value;
-                    current.password = pwField._input.value;
-                    if (current.encryptedMode) {
-                        const keyInput = keyWrap.querySelector(`.${namespace}-input`);
-                        const passphrase = keyInput ? keyInput.value : '';
-                        if (!passphrase) { alert('已啟用自訂加密金鑰，請輸入金鑰才能保存'); return; }
-                        const enc = await AccountCrypto.encryptPair(current.account, current.password, passphrase);
-                        current.account = enc.account;
-                        current.password = enc.password;
-                        current.encMeta = enc.encMeta;
-                        if (current.saveKey) KeyVault.save(current.id, passphrase);
-                        else KeyVault.remove(current.id);
-                    } else {
-                        const passphrase = await Crypto.getDefaultPassphrase(current.hostname);
-                        const enc = await AccountCrypto.encryptPair(current.account, current.password, passphrase);
-                        current.account = enc.account;
-                        current.password = enc.password;
-                        current.encMeta = enc.encMeta;
-                    }
-                    upsertAccount(current);
-                    alert('已保存此帳號設定');
-                }
-            });
-            const deleteBtn = createButton('🗑 刪除此帳號', {
-                variant: 'danger',
-                onClick: () => {
-                    if (confirm('確定要刪除這組帳號設定？')) {
-                        deleteAccount(current.id);
-                        alert('已刪除');
-                        panelEl.style.display = 'none';
-                    }
-                }
-            });
-
-            container.appendChild(hint);
-            container.appendChild(accField);
-            container.appendChild(pwField);
-            container.appendChild(keyWrap);
-            container.appendChild(h('div', { class: `${namespace}-btn-row` }, [saveBtn, deleteBtn]));
-        }
-
-        /* ---------------- Settings Tab ---------------- */
-        function renderSettings(container) {
-            container.innerHTML = '';
-
-            const modeGroup = h('div', { class: `${namespace}-radio-group` });
-            [['autofill', '自動填入'], ['autoprompt', '自動提示']].forEach(([val, label]) => {
-                const radio = h('input', { type: 'radio', name: `${namespace}-mode`, value: val });
-                radio.checked = current.mode === val;
-                radio.addEventListener('change', () => { current.mode = val; refreshAutoLoginState(); });
-                modeGroup.appendChild(h('label', { class: `${namespace}-radio-item` }, [radio, label]));
-            });
-            container.appendChild(h('div', { class: `${namespace}-field` }, [
-                h('label', { class: `${namespace}-label` }, '偵測到登入欄位時的行為（二選一）'),
-                modeGroup
-            ]));
-
-            const autoLoginSwitch = createSwitch({
-                checked: current.autoLoginAfterFill,
-                onChange: v => current.autoLoginAfterFill = v
-            });
-            const autoLoginRow = createRow({
-                label: '填入後自動點擊登入',
-                desc: '僅在「自動填入」模式下生效',
-                control: autoLoginSwitch
-            });
-            container.appendChild(autoLoginRow);
-
-            function refreshAutoLoginState() {
-                const disabled = current.mode !== 'autofill';
-                autoLoginSwitch._input.disabled = disabled;
-                autoLoginRow.style.opacity = disabled ? .5 : 1;
-            }
-            refreshAutoLoginState();
-
-            const opField = createTextInput({
-                label: '填入/登入後自訂操作（選填，一段簡短說明或指令代稱，實際邏輯請至「進階功能」撰寫）',
-                value: current.postFillOperation,
-                onInput: v => current.postFillOperation = v
-            });
-            container.appendChild(opField);
-
-            container.appendChild(h('hr', { style: `border-color: var(--${namespace}-border); opacity:.4; margin: 14px 0;` }));
-
-            const encSwitch = createSwitch({
-                checked: current.encryptedMode,
-                onChange: v => {
-                    current.encryptedMode = v;
-                    if (v) { current.mode = 'autoprompt'; renderSettings(container); }
-                    refreshSaveKeyRow();
-                }
-            });
-            container.appendChild(createRow({
-                label: '啟用自訂加密金鑰',
-                desc: '啟用後將強制改為「自動提示」模式（無法背景自動登入，除非保存金鑰）',
-                control: encSwitch
-            }));
-
-            const saveKeySwitch = createSwitch({
-                checked: current.saveKey,
-                onChange: v => current.saveKey = v
-            });
-            const saveKeyRow = createRow({
-                label: '保存金鑰於此網站',
-                desc: '保存後可自動解密並自動填入/登入；不保存則每次需手動輸入金鑰',
-                control: saveKeySwitch
-            });
-            container.appendChild(saveKeyRow);
-            function refreshSaveKeyRow() {
-                saveKeyRow.style.display = current.encryptedMode ? 'flex' : 'none';
-            }
-            refreshSaveKeyRow();
-        }
-
-        /* ---------------- Advanced Tab ---------------- */
-        function renderAdvanced(container) {
-            container.innerHTML = '';
-            container.appendChild(h('div', { class: `${namespace}-hint` },
-                '此腳本會以 async function(ctx) 執行，可用 ctx.account, ctx.password, ctx.accountField, ctx.passwordField, ctx.submitButton, await ctx.delay(ms), ctx.type(el,text), ctx.click(el)'));
-            const scriptArea = createTextArea({
-                value: current.customLoginScript,
-                placeholder: '例如：\nawait ctx.delay(1000);\nctx.click(ctx.submitButton);',
-                onInput: v => current.customLoginScript = v
-            });
-            container.appendChild(scriptArea);
-            container.appendChild(createButton('💾 保存腳本', {
-                variant: 'primary',
-                onClick: () => { upsertAccount(current); alert('已保存自訂腳本'); }
-            }));
-        }
-
-        /* ---------------- Menu (主題) Tab ---------------- */
-        function renderMenu(container) {
-            container.innerHTML = '';
-            const themeGroup = h('div', { class: `${namespace}-radio-group` });
-            [['default', '預設主題'], ['custom', '自訂主題']].forEach(([val, label]) => {
-                const radio = h('input', { type: 'radio', name: `${namespace}-theme-mode`, value: val });
-                radio.checked = (global.theme.mode === val) || (val === 'default' && global.theme.mode !== 'custom');
-                radio.addEventListener('change', () => {
-                    if (val === 'default') global.theme.mode = 'light';
-                    else global.theme.mode = 'custom';
-                    Store.saveGlobal(global);
-                    applyTheme(host, global.theme);
-                    renderMenu(container);
-                });
-                themeGroup.appendChild(h('label', { class: `${namespace}-radio-item` }, [radio, label]));
-            });
-            container.appendChild(h('div', { class: `${namespace}-field` }, [
-                h('label', { class: `${namespace}-label` }, '主題模式'),
-                themeGroup
-            ]));
-
-            if (global.theme.mode !== 'custom') {
-                const darkSwitch = createSwitch({
-                    checked: global.theme.mode === 'dark',
-                    onChange: v => {
-                        global.theme.mode = v ? 'dark' : 'light';
-                        Store.saveGlobal(global);
-                        applyTheme(host, global.theme);
-                    }
-                });
-                container.appendChild(createRow({ label: '暗黑模式', control: darkSwitch }));
-            } else {
-                const colorDefs = [
-                    ['bg', '背景色', '#ffffff'], ['bg-2', '次要背景', '#f4f5f7'],
-                    ['fg', '文字色', '#1f2328'], ['accent', '強調色', '#3b82f6'],
-                    ['border', '邊框色', '#e2e4e8']
-                ];
-                colorDefs.forEach(([key, label, def]) => {
-                    const val = global.theme.vars[key] || def;
-                    const input = h('input', { type: 'color', value: val, style: 'width:44px;height:30px;border:none;background:none;cursor:pointer;' });
-                    input.addEventListener('input', () => {
-                        global.theme.vars[key] = input.value;
-                        Store.saveGlobal(global);
-                        applyTheme(host, global.theme);
-                    });
-                    container.appendChild(createRow({ label, control: input }));
-                });
+                };
+            },
+            async decryptPair(entry, passphrase) {
+                const { encMeta } = entry;
+                return {
+                    account: await decrypt(entry.account, passphrase, encMeta.accSalt, encMeta.accIv),
+                    password: await decrypt(entry.password, passphrase, encMeta.pwSalt, encMeta.pwIv)
+                };
             }
         }
-
-        const tabs = createTabs([
-            { key: 'home', label: '主頁', render: renderHome },
-            { key: 'settings', label: '功能設置', render: renderSettings },
-            { key: 'advanced', label: '進階功能', render: renderAdvanced },
-            { key: 'menu', label: '菜單設置', render: renderMenu }
-        ]);
-
-        const resizeHandle = h('div', { class: `${namespace}-resize-handle` },
-            h('svg', { viewBox: '0 0 16 16', html: '<path d="M16 16H10L16 10Z" fill="currentColor"/><path d="M16 8L8 16" stroke="currentColor" stroke-width="1.2"/>' }));
-
-        const panelEl = h('div', { class: `${namespace}-panel` }, [handle, tabs, resizeHandle]);
-        if (global.panel.w) panelEl.style.setProperty('--ual-panel-w', global.panel.w + 'px');
-        if (global.panel.x !== null) { panelEl.style.left = global.panel.x + 'px'; panelEl.style.transform = 'none'; }
-        if (global.panel.y !== null) panelEl.style.top = global.panel.y + 'px';
-
-        applyTheme(host, global.theme);
-        shadow.appendChild(panelEl);
-
-        makeDraggable(panelEl, handle, ({ left, top }) => {
-            global.panel.x = left; global.panel.y = top; Store.saveGlobal(global);
-        });
-        makeResizable(panelEl, resizeHandle, ({ w }) => {
-            global.panel.w = w; Store.saveGlobal(global);
-        });
-
-        panelInstance = { host, shadow, panelEl };
-    }
+    })();
 
     /* ======================================================================
-     * 8. 自動提示彈窗 (獨立 Shadow DOM)
+     * 登入欄位查找
      * ==================================================================== */
 
-    function maskPassword(pw) {
-        if (!pw) return '';
-        return pw.slice(0, Math.min(3, pw.length)) + '***';
-    }
+    const LoginFields = (() => {
+        const passwordInputSelector = "input[type='password']:not([disabled]):not([readonly])";
+        const accountInputSelector = "input[type='text'], input[type='email'], input[type='tel']";
+        const accountMetaRegex = /user|acc|mail|login|id|auth|ident|帳號|賬號|用戶|信箱/i;
+        const submitTextRegex = /login|sign|submit|confirm|enter|next|登入|登錄|送出|確定/i;
 
-    function copyToClipboard(text) {
-        try {
-            navigator.clipboard.writeText(text);
-        } catch (e) {
-            const ta = document.createElement('textarea');
-            ta.value = text; document.body.appendChild(ta); ta.select();
-            document.execCommand('copy'); ta.remove();
-        }
-    }
-
-    function showPromptPopup({ account, maskedPassword, rawPassword, onFillClick, allowFill }) {
-        const { host, shadow } = createShadowHost('prompt-' + Date.now());
-        const global = Store.getGlobal();
-        applyTheme(host, global.theme);
-
-        const closeBtn = h('button', { class: `${namespace}-close-btn`, type: 'button' }, '✕');
-        const box = h('div', { class: `${namespace}-panel`, style: 'position:fixed; top:16px; right:16px; left:auto; transform:none; width: 280px;' });
-        closeBtn.addEventListener('click', () => host.remove());
-
-        const accCopyBtn = createButton('複製', { onClick: () => copyToClipboard(account) });
-        const pwCopyBtn = createButton('複製', { onClick: () => copyToClipboard(rawPassword) });
-
-        const body = h('div', { style: 'padding:14px;' }, [
-            h('div', { class: `${namespace}-row` }, [h('span', {}, `帳號：${account}`), accCopyBtn]),
-            h('div', { class: `${namespace}-row` }, [h('span', { class: `${namespace}-mask-value` }, `密碼：${maskedPassword}`), pwCopyBtn])
-        ]);
-
-        if (allowFill) {
-            const fillBtn = createButton('✍️ 自動填寫', { variant: 'primary', onClick: () => { onFillClick(); host.remove(); } });
-            body.appendChild(h('div', { class: `${namespace}-btn-row` }, [fillBtn]));
+        function isVisible(element) {
+            return Boolean(element) && element.getClientRects().length > 0;
         }
 
-        box.appendChild(h('div', { class: `${namespace}-handle` }, [h('span', { class: `${namespace}-title` }, '🔔 登入資訊提示'), closeBtn]));
-        box.appendChild(body);
-        shadow.appendChild(box);
-    }
-
-    function showDecryptPopup({ account }, onDecrypted) {
-        const { host, shadow } = createShadowHost('decrypt-' + Date.now());
-        const global = Store.getGlobal();
-        applyTheme(host, global.theme);
-
-        const closeBtn = h('button', { class: `${namespace}-close-btn`, type: 'button' }, '✕');
-        const box = h('div', { class: `${namespace}-panel`, style: 'position:fixed; top:16px; right:16px; left:auto; transform:none; width: 300px;' });
-        closeBtn.addEventListener('click', () => host.remove());
-
-        const keyField = createTextInput({ label: '請輸入解密金鑰', type: 'password' });
-        const decryptBtn = createButton('🔓 解密', {
-            variant: 'primary',
-            onClick: async () => {
-                try {
-                    const { account: acc, password: pw } = await AccountCrypto.decryptPair(account, keyField._input.value);
-                    host.remove();
-                    onDecrypted(acc, pw);
-                } catch (e) {
-                    alert('解密失敗，金鑰錯誤');
+        function* openShadowRoots(root = document) {
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+            let node = walker.nextNode();
+            while (node) {
+                const shadow = node.shadowRoot;
+                if (shadow && !node.id?.startsWith(`${Namespace}-host-`)) {
+                    yield shadow;
+                    yield* openShadowRoots(shadow);
                 }
+                node = walker.nextNode();
             }
-        });
-
-        const body = h('div', { style: 'padding:14px;' }, [keyField, h('div', { class: `${namespace}-btn-row` }, [decryptBtn])]);
-        box.appendChild(h('div', { class: `${namespace}-handle` }, [h('span', { class: `${namespace}-title` }, '🔐 需要金鑰解密'), closeBtn]));
-        box.appendChild(body);
-        shadow.appendChild(box);
-    }
-
-    function showKeyLostPopup(account) {
-        const { host, shadow } = createShadowHost('keylost-' + Date.now());
-        const global = Store.getGlobal();
-        applyTheme(host, global.theme);
-
-        const box = h('div', { class: `${namespace}-panel`, style: 'position:fixed; top:16px; right:16px; left:auto; transform:none; width: 300px;' });
-        const closeBtn = h('button', { class: `${namespace}-close-btn`, type: 'button' }, '✕');
-        closeBtn.addEventListener('click', () => {
-            host.remove();
-            deleteAccount(account.id);
-        });
-        const body = h('div', { style: 'padding:14px;' }, [
-            h('div', {}, '🔑 金鑰遺失，此帳號資料已無法解密。'),
-            h('div', { class: `${namespace}-hint` }, '關閉此視窗後，這組帳號設定將自動被清除。')
-        ]);
-        box.appendChild(h('div', { class: `${namespace}-handle` }, [h('span', { class: `${namespace}-title` }, '⚠️ 金鑰遺失'), closeBtn]));
-        box.appendChild(body);
-        shadow.appendChild(box);
-    }
-
-    /* ======================================================================
-     * 9. 登入欄位偵測引擎
-     * ==================================================================== */
-
-    function isVisible(el) {
-        if (!el) return false;
-        const rect = el.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) return false;
-        const style = getComputedStyle(el);
-        return style.visibility !== 'hidden' && style.display !== 'none';
-    }
-
-    function queryAllDeep(selector, root = document) {
-        const results = [...root.querySelectorAll(selector)];
-        const all = root.querySelectorAll('*');
-        all.forEach(el => {
-            if (el.shadowRoot) results.push(...queryAllDeep(selector, el.shadowRoot));
-        });
-        return results;
-    }
-
-    function findSubmitButton(scope) {
-        const submitRegex = /login|sign|submit|confirm|enter|next|登入|登錄|送出|確定/i;
-        const explicit = scope.querySelector("button[type='submit'], input[type='submit']");
-        if (explicit) return explicit;
-        const candidates = [...scope.querySelectorAll("button, [role='button'], input[type='button']")];
-        return candidates.find(btn => submitRegex.test(btn.textContent || btn.value || '')) || null;
-    }
-
-    function findLoginFields() {
-        const passwordFields = queryAllDeep("input[type='password']:not([disabled]):not([readonly])")
-            .filter(isVisible);
-        if (passwordFields.length === 0) return null;
-        const passwordField = passwordFields[0];
-
-        const loginForm = passwordField.closest('form');
-        const searchScope = loginForm || passwordField.getRootNode().host?.closest?.('body') || document.body;
-
-        const highConfidence = searchScope.querySelector("input[autocomplete='username'], input[autocomplete='email']");
-        if (highConfidence && isVisible(highConfidence)) {
-            return { accountField: highConfidence, passwordField, submitButton: findSubmitButton(searchScope) };
         }
 
-        const pwRect = passwordField.getBoundingClientRect();
-        const accountRegex = /user|acc|mail|login|id|auth|ident|帳號|賬號|用戶|信箱/i;
-        const inputs = [...searchScope.querySelectorAll("input[type='text'], input[type='email'], input[type='tel']")]
-            .filter(isVisible);
+        function findPasswordField() {
+            const lightField = [...document.querySelectorAll(passwordInputSelector)].find(isVisible);
+            if (lightField) return lightField;
 
-        const candidates = [];
-        inputs.forEach(input => {
+            for (const root of openShadowRoots()) {
+                const shadowField = [...root.querySelectorAll(passwordInputSelector)].find(isVisible);
+                if (shadowField) return shadowField;
+            }
+
+            return null;
+        }
+
+        function findSubmitButton(searchScope) {
+            const explicit = searchScope.querySelector("button[type='submit'], input[type='submit']");
+            if (isVisible(explicit)) return explicit;
+
+            return [...searchScope.querySelectorAll("button, [role='button'], input[type='button']")]
+                .find(element => isVisible(element) && submitTextRegex.test(element.textContent || element.value || '')) || null;
+        }
+
+        function scoreAccountField(input, passwordRect) {
             let score = 0;
             const meta = [input.id, input.name, input.placeholder, input.getAttribute('aria-label'), input.type].join(' ');
             if (input.type === 'email') score += 5;
-            if (accountRegex.test(meta)) score += 6;
+            if (accountMetaRegex.test(meta)) score += 6;
 
             const rect = input.getBoundingClientRect();
-            const vDist = pwRect.top - rect.bottom;
-            const hOffset = Math.abs((pwRect.left + pwRect.width / 2) - (rect.left + rect.width / 2));
-            if (vDist >= 0 && vDist < 150 && hOffset < 120) {
-                score += 15 + (150 - vDist) / 10 + (120 - hOffset) / 10;
+            const verticalDistance = passwordRect.top - rect.bottom;
+            const horizontalOffset = Math.abs((passwordRect.left + passwordRect.width / 2) - (rect.left + rect.width / 2));
+            if (verticalDistance >= 0 && verticalDistance < 150 && horizontalOffset < 120) {
+                score += 15 + (150 - verticalDistance) / 10 + (120 - horizontalOffset) / 10;
             }
-            if (score > 0) candidates.push({ input, score });
-        });
 
-        if (candidates.length === 0) return { passwordField, submitButton: findSubmitButton(searchScope) };
-        candidates.sort((a, b) => b.score - a.score);
-        return { accountField: candidates[0].input, passwordField, submitButton: findSubmitButton(searchScope) };
-    }
-
-    /* ======================================================================
-     * 10. 表單操作 / 自訂腳本執行
-     * ==================================================================== */
-
-    function simulateUserInput(element, text) {
-        if (!element || element.value === text) return;
-        element.focus();
-        const proto = Object.getPrototypeOf(element);
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (setter) setter.call(element, text); else element.value = text;
-        element.dispatchEvent(new Event('input', { bubbles: true }));
-        element.dispatchEvent(new Event('change', { bubbles: true }));
-        element.blur();
-    }
-    function simulateClick(element) {
-        if (!element || element.disabled) return;
-        const opts = { bubbles: true, cancelable: true };
-        element.dispatchEvent(new MouseEvent('mousedown', opts));
-        element.dispatchEvent(new MouseEvent('mouseup', opts));
-        element.dispatchEvent(new MouseEvent('click', opts));
-        if (element.type === 'submit' && element.form) element.form.requestSubmit();
-    }
-
-    async function runCustomScript(code, ctxExtra) {
-        if (!code || !code.trim()) return;
-        const AsyncFunction = Object.getPrototypeOf(async function () { }).constructor;
-        try {
-            const fn = new AsyncFunction('ctx', code);
-            await fn({
-                delay: ms => new Promise(r => setTimeout(r, ms)),
-                click: simulateClick,
-                type: simulateUserInput,
-                ...ctxExtra
-            });
-        } catch (e) {
-            console.error('[UAL] 自訂腳本執行錯誤:', e);
+            return score;
         }
-    }
+
+        function find() {
+            const passwordField = findPasswordField();
+            if (!passwordField) return null;
+
+            const searchScope = passwordField.closest('form') || passwordField.getRootNode();
+            const submitButton = findSubmitButton(searchScope);
+
+            const highConfidenceField = [...searchScope.querySelectorAll("input[autocomplete='username'], input[autocomplete='email']")]
+                .find(input => input !== passwordField && isVisible(input));
+            if (highConfidenceField) {
+                return { accountField: highConfidenceField, passwordField, submitButton };
+            }
+
+            const passwordRect = passwordField.getBoundingClientRect();
+            const candidates = [...searchScope.querySelectorAll(accountInputSelector)]
+                .filter(input => input !== passwordField && isVisible(input) && !input.disabled && !input.readOnly)
+                .map(input => ({ input, score: scoreAccountField(input, passwordRect) }))
+                .filter(candidate => candidate.score > 0)
+                .sort((a, b) => b.score - a.score);
+
+            return {
+                accountField: candidates[0]?.input || null,
+                passwordField,
+                submitButton
+            };
+        }
+
+        return { find };
+    })();
 
     /* ======================================================================
-     * 11. 自動填入 / 自動提示 Controller
+     * 模擬真人輸入 / 點擊
      * ==================================================================== */
 
-    let handledOnce = false;
-
-    function throttle(fn, wait) {
-        let last = 0, timer = null;
-        return (...args) => {
-            const now = Date.now();
-            if (now - last >= wait) { last = now; fn(...args); }
-            else {
-                clearTimeout(timer);
-                timer = setTimeout(() => { last = Date.now(); fn(...args); }, wait - (now - last));
-            }
-        };
-    }
-
-    async function handleDetection() {
-        const account = findAccountForCurrentPage();
-        if (!account) return;
-
-        const fields = findLoginFields();
-        if (!fields || !fields.passwordField) return;
-        // 自動提示模式需要三者皆存在才觸發；自動填入模式帳密欄位存在即可嘗試
-        if (account.mode === 'autoprompt' && (!fields.accountField || !fields.submitButton)) return;
-        if (!fields.accountField) return;
-
-        if (handledOnce) return;
-        handledOnce = true;
-        touchAccount(account.id);
-
-        const doFill = async (plainAccount, plainPassword) => {
-            simulateUserInput(fields.accountField, plainAccount);
-            simulateUserInput(fields.passwordField, plainPassword);
-            if (account.autoLoginAfterFill) {
-                await new Promise(r => setTimeout(r, 400));
-                simulateClick(fields.submitButton);
-            }
-            await runCustomScript(account.customLoginScript, {
-                account: plainAccount, password: plainPassword,
-                accountField: fields.accountField, passwordField: fields.passwordField, submitButton: fields.submitButton
-            });
+    const HumanInput = (() => {
+        const typingDelay = {
+            beforeType: [120, 320],
+            perCharacter: [18, 55],
+            afterType: [80, 180],
+            beforeClick: [300, 700],
+            beforeSubmit: [350, 900]
         };
 
-        try {
-            if (!account.encryptedMode) {
-                // 一般模式：用預設金鑰全自動解密
-                const passphrase = await Crypto.getDefaultPassphrase(account.hostname);
-                const { account: acc, password: pw } = await AccountCrypto.decryptPair(account, passphrase);
-                if (account.mode === 'autofill') {
-                    await doFill(acc, pw);
-                } else {
-                    showPromptPopup({
-                        account: acc, maskedPassword: maskPassword(pw), rawPassword: pw,
-                        allowFill: true, onFillClick: () => doFill(acc, pw)
-                    });
-                }
-                return;
-            }
+        function randomInRange([min, max]) {
+            return min + Math.random() * (max - min);
+        }
 
-            // 自訂加密金鑰模式
-            if (account.saveKey) {
-                const savedKey = KeyVault.load(account.id);
-                if (!savedKey) { showKeyLostPopup(account); return; }
+        function setNativeValue(element, value) {
+            const prototype = Object.getPrototypeOf(element);
+            const valueSetter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+            if (valueSetter) valueSetter.call(element, value);
+            else element.value = value;
+        }
+
+        function dispatchKeyboardEvent(element, type, key) {
+            element.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true }));
+        }
+
+        function dispatchMouseEvent(element, type, options) {
+            element.dispatchEvent(new MouseEvent(type, options));
+        }
+
+        function dispatchPointerEvent(element, type, options) {
+            element.dispatchEvent(new PointerEvent(type, options));
+        }
+
+        async function typeText(element, text) {
+            if (!element || element.value === text) return;
+
+            element.focus({ preventScroll: true });
+            element.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+            await Lib.sleep(randomInRange(typingDelay.beforeType));
+
+            element.select?.();
+
+            let typed = '';
+            for (const character of text) {
+                dispatchKeyboardEvent(element, 'keydown', character);
+
+                let inserted = false;
                 try {
-                    const { account: acc, password: pw } = await AccountCrypto.decryptPair(account, savedKey);
-                    if (account.mode === 'autofill') {
-                        await doFill(acc, pw);
-                    } else {
-                        showPromptPopup({
-                            account: acc, maskedPassword: maskPassword(pw), rawPassword: pw,
-                            allowFill: true, onFillClick: () => doFill(acc, pw)
-                        });
-                    }
-                } catch (e) {
-                    showKeyLostPopup(account);
+                    inserted = document.execCommand('insertText', false, character);
+                } catch (error) {
+                    inserted = false;
                 }
-            } else {
-                // 未保存金鑰：一律跳出手動輸入金鑰的提示窗
-                showDecryptPopup(account, (acc, pw) => {
-                    showPromptPopup({
-                        account: acc, maskedPassword: maskPassword(pw), rawPassword: pw,
-                        allowFill: true, onFillClick: () => doFill(acc, pw)
+
+                typed += character;
+                if (!inserted) {
+                    setNativeValue(element, typed);
+                    try {
+                        element.setSelectionRange(typed.length, typed.length);
+                    } catch (error) {
+                        // 部分 input type 不支援 selection range
+                    }
+                    element.dispatchEvent(new InputEvent('input', {
+                        bubbles: true,
+                        inputType: 'insertText',
+                        data: character
+                    }));
+                }
+
+                dispatchKeyboardEvent(element, 'keyup', character);
+                await Lib.sleep(randomInRange(typingDelay.perCharacter));
+            }
+
+            element.dispatchEvent(new Event('change', { bubbles: true }));
+            await Lib.sleep(randomInRange(typingDelay.afterType));
+            element.blur();
+            element.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+        }
+
+        async function clickElement(element) {
+            if (!element || element.disabled) return;
+
+            element.scrollIntoView({ block: 'center' });
+            await Lib.sleep(randomInRange(typingDelay.beforeClick));
+
+            const rect = element.getBoundingClientRect();
+            const x = rect.left + rect.width * (0.35 + Math.random() * 0.3);
+            const y = rect.top + rect.height * (0.35 + Math.random() * 0.3);
+            const mouseOptions = {
+                bubbles: true,
+                cancelable: true,
+                view: window,
+                clientX: x,
+                clientY: y,
+                screenX: window.screenX + x,
+                screenY: window.screenY + y
+            };
+            const pointerOptions = { ...mouseOptions, pointerType: 'mouse', isPrimary: true };
+
+            dispatchPointerEvent(element, 'pointerover', pointerOptions);
+            dispatchMouseEvent(element, 'mouseover', mouseOptions);
+            dispatchPointerEvent(element, 'pointerenter', { ...pointerOptions, bubbles: false });
+            dispatchMouseEvent(element, 'mouseenter', { ...mouseOptions, bubbles: false });
+            dispatchPointerEvent(element, 'pointermove', pointerOptions);
+            dispatchMouseEvent(element, 'mousemove', mouseOptions);
+            await Lib.sleep(randomInRange([30, 90]));
+
+            dispatchPointerEvent(element, 'pointerdown', { ...pointerOptions, buttons: 1 });
+            dispatchMouseEvent(element, 'mousedown', { ...mouseOptions, buttons: 1 });
+            element.focus?.({ preventScroll: true });
+            await Lib.sleep(randomInRange([40, 100]));
+
+            dispatchPointerEvent(element, 'pointerup', { ...pointerOptions, buttons: 0 });
+            dispatchMouseEvent(element, 'mouseup', { ...mouseOptions, buttons: 0 });
+            element.click();
+        }
+
+        async function pressEnter(element) {
+            await Lib.sleep(randomInRange(typingDelay.beforeSubmit));
+
+            ['keydown', 'keypress', 'keyup'].forEach(type => {
+                element.dispatchEvent(new KeyboardEvent(type, {
+                    key: 'Enter',
+                    code: 'Enter',
+                    bubbles: true,
+                    cancelable: true
+                }));
+            });
+
+            const form = element.closest('form');
+            if (!form) return;
+
+            if (typeof form.requestSubmit === 'function') form.requestSubmit();
+            else form.submit();
+        }
+
+        async function submit({ submitButton, passwordField }) {
+            await Lib.sleep(randomInRange(typingDelay.beforeSubmit));
+            if (submitButton) await clickElement(submitButton);
+            else await pressEnter(passwordField);
+        }
+
+        return { typeText, click: clickElement, pressEnter, submit };
+    })();
+
+    /* ======================================================================
+     * 提示 / 解密彈窗
+     * ==================================================================== */
+
+    const LoginPrompt = (() => {
+        function maskPassword(password) {
+            if (!password) return '';
+            return password.slice(0, Math.min(3, password.length)) + '***';
+        }
+
+        async function copyToClipboard(text) {
+            try {
+                await navigator.clipboard.writeText(text);
+            } catch (error) {
+                const textarea = Lib.createElement(document.body, 'textarea');
+                textarea.value = text;
+                textarea.select();
+                document.execCommand('copy');
+                textarea.remove();
+            }
+        }
+
+        function createPopup(suffix, title, width) {
+            const { host, shadow } = createUI.shadowHost(`${suffix}-${Date.now()}`);
+            Appearance.apply(host, Appearance.load().theme);
+
+            const closeButton = Lib.createElement('button', {
+                class: `${Namespace}-close-btn`,
+                type: 'button',
+                text: '✕'
+            });
+            closeButton.addEventListener('click', () => host.remove());
+
+            const handle = Lib.createElement('div', { class: `${Namespace}-handle` });
+            handle.append(
+                Lib.createElement('span', { class: `${Namespace}-title`, text: title }),
+                closeButton
+            );
+
+            const body = Lib.createElement('div', { style: 'padding: 14px;' });
+            const box = Lib.createElement('div', {
+                class: `${Namespace}-panel`,
+                style: `position: fixed; top: 16px; right: 16px; left: auto; transform: none; width: ${width}px;`
+            });
+            box.append(handle, body);
+            shadow.appendChild(box);
+
+            return { host, body };
+        }
+
+        function showCredentials({ account, password, onFillClick, allowFill }) {
+            const { host, body } = createPopup('prompt', '🔔 登入資訊提示', 280);
+
+            const accountRow = Lib.createElement('div', { class: `${Namespace}-row` });
+            accountRow.append(
+                Lib.createElement('span', { text: `帳號：${account}` }),
+                createUI.button('複製', { onClick: () => copyToClipboard(account) })
+            );
+
+            const passwordRow = Lib.createElement('div', { class: `${Namespace}-row` });
+            passwordRow.append(
+                Lib.createElement('span', { class: `${Namespace}-mask-value`, text: `密碼：${maskPassword(password)}` }),
+                createUI.button('複製', { onClick: () => copyToClipboard(password) })
+            );
+
+            body.append(accountRow, passwordRow);
+
+            if (allowFill) {
+                const buttonRow = Lib.createElement('div', { class: `${Namespace}-btn-row` });
+                buttonRow.appendChild(createUI.button('✍️ 自動填寫', {
+                    variant: 'primary',
+                    onClick: async () => {
+                        try {
+                            await onFillClick();
+                            host.remove();
+                        } catch (error) {
+                            console.error('[AutoLogin] 自動填寫失敗:', error);
+                        }
+                    }
+                }));
+                body.appendChild(buttonRow);
+            }
+        }
+
+        function showDecrypt(account, onDecrypted) {
+            const { host, body } = createPopup('decrypt', '🔐 需要金鑰解密', 300);
+
+            const keyField = createUI.textInput({ label: '請輸入解密金鑰', type: 'password' });
+            const decryptButton = createUI.button('🔓 解密', {
+                variant: 'primary',
+                onClick: async () => {
+                    try {
+                        const credentials = await Crypto.decryptPair(account, keyField._input.value);
+                        host.remove();
+                        await onDecrypted(credentials.account, credentials.password);
+                    } catch (error) {
+                        alert('解密失敗，金鑰錯誤');
+                    }
+                }
+            });
+
+            const buttonRow = Lib.createElement('div', { class: `${Namespace}-btn-row` });
+            buttonRow.appendChild(decryptButton);
+            body.append(keyField, buttonRow);
+        }
+
+        return { showCredentials, showDecrypt };
+    })();
+
+    /* ======================================================================
+     * Monaco 腳本編輯器（同源 iframe 隔離）
+     * ==================================================================== */
+
+    const ScriptEditor = (() => {
+        const MonacoCdn = 'https://cdn.jsdelivr.net/npm/monaco-editor@0.58.0/min';
+        const MonacoLoadTimeout = 15000;
+        const MonacoFrameStyle = [
+            'html,body{margin:0;height:100%;overflow:hidden;background:transparent}',
+            'body>div{position:absolute;inset:0}'
+        ].join('');
+
+        function create(mount, { initialValue = '', dark = false, onChange, onSave } = {}) {
+            const textarea = Lib.createElement('textarea', {
+                class: `${Namespace}-script-textarea`,
+                attr: { spellcheck: 'false' },
+                placeholder: '（尚未撰寫腳本）'
+            });
+            textarea.value = initialValue || '';
+            mount.appendChild(textarea);
+
+            let disposed = false;
+            let loadFailed = false;
+            let frame = null;
+            let frameWindow = null;
+            let editor = null;
+            let loadTimer = null;
+
+            const readValue = () => editor ? editor.getValue() : textarea.value;
+
+            function clearLoadTimer() {
+                if (loadTimer === null) return;
+                clearTimeout(loadTimer);
+                loadTimer = null;
+            }
+
+            function destroyFrame() {
+                clearLoadTimer();
+                try { editor?.dispose(); } catch (error) { /* ignore */ }
+                editor = null;
+                frameWindow = null;
+                try { frame?.remove(); } catch (error) { /* ignore */ }
+                frame = null;
+                mount.classList.remove(`${Namespace}-script-editor-ready`);
+            }
+
+            function failLoad(message, error) {
+                if (disposed || editor) return;
+                loadFailed = true;
+                console.warn(message, error || '');
+                destroyFrame();
+            }
+
+            function attachEditor(monaco, editorHost) {
+                editor = monaco.editor.create(editorHost, {
+                    value: textarea.value,
+                    language: 'javascript',
+                    theme: dark ? 'vs-dark' : 'vs',
+                    minimap: { enabled: false },
+                    automaticLayout: true,
+                    fontSize: 16,
+                    tabSize: 4,
+                    wordWrap: 'on',
+                    scrollBeyondLastLine: false,
+                    fixedOverflowWidgets: true
+                });
+                editor.onDidChangeModelContent(() => onChange?.(editor.getValue()));
+                editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => onSave?.(editor.getValue()));
+                editor.focus();
+                clearLoadTimer();
+                mount.classList.add(`${Namespace}-script-editor-ready`);
+            }
+
+            function startRequire(editorHost) {
+                if (disposed || loadFailed || editor) return;
+
+                try {
+                    frameWindow.require.config({ paths: { vs: `${MonacoCdn}/vs` } });
+                    frameWindow.require(['vs/editor/editor.main'], () => {
+                        if (disposed || loadFailed) return;
+                        try {
+                            attachEditor(frameWindow.monaco, editorHost);
+                        } catch (error) {
+                            failLoad('[AutoLogin] Monaco 編輯器初始化失敗，沿用純文字編輯器:', error);
+                        }
+                    }, error => failLoad('[AutoLogin] Monaco 載入失敗，沿用純文字編輯器:', error));
+                } catch (error) {
+                    failLoad('[AutoLogin] Monaco 載入失敗，沿用純文字編輯器:', error);
+                }
+            }
+
+            function initFrame() {
+                if (disposed) return;
+
+                const doc = frame.contentDocument;
+                frameWindow = frame.contentWindow;
+                if (!doc?.body || !frameWindow) {
+                    failLoad('[AutoLogin] Monaco iframe 初始化失敗，沿用純文字編輯器');
+                    return;
+                }
+
+                doc.head.appendChild(Lib.createElement('style', { text: MonacoFrameStyle }));
+
+                // Monaco 需要由 iframe 文件建立的節點，這裡把 Lib 建立的節點帶進 iframe realm
+                const editorHost = doc.importNode(Lib.createElement('div'), true);
+                doc.body.appendChild(editorHost);
+
+                // script 直接 append，保留 Lib 綁定的 load / error 監聽器
+                const loaderScript = Lib.createElement('script', {
+                    attr: { src: `${MonacoCdn}/vs/loader.js` },
+                    on: {
+                        load: () => startRequire(editorHost),
+                        error: () => failLoad('[AutoLogin] Monaco loader 載入失敗，沿用純文字編輯器')
+                    }
+                });
+                doc.head.appendChild(loaderScript);
+
+                loadTimer = setTimeout(
+                    () => failLoad('[AutoLogin] Monaco 載入逾時，沿用純文字編輯器'),
+                    MonacoLoadTimeout
+                );
+            }
+
+            function bootMonaco() {
+                frame = Lib.createElement('iframe', {
+                    class: `${Namespace}-script-frame`,
+                    attr: { title: 'JavaScript 編輯器' }
+                });
+                mount.appendChild(frame);
+
+                if (frame.contentDocument?.body) initFrame();
+                else frame.addEventListener('load', initFrame, { once: true });
+            }
+
+            textarea.addEventListener('input', () => onChange?.(textarea.value));
+            textarea.addEventListener('keydown', event => {
+                if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
+                event.preventDefault();
+                onSave?.(textarea.value);
+            });
+
+            bootMonaco();
+            textarea.focus();
+
+            return {
+                getValue: readValue,
+                setTheme(isDark) {
+                    try { frameWindow?.monaco?.editor.setTheme(isDark ? 'vs-dark' : 'vs'); } catch (error) { /* ignore */ }
+                },
+                dispose() {
+                    disposed = true;
+                    textarea.remove();
+                    destroyFrame();
+                }
+            };
+        }
+
+        return { create };
+    })();
+
+    /* ======================================================================
+     * 登入流程
+     * ==================================================================== */
+
+    const LoginFlow = (() => {
+        let inProgress = false;
+        let observer = null;
+
+        function runCustomScript(code, context) {
+            const trimmed = code?.trim();
+            if (!trimmed) return;
+
+            const AsyncFunction = Object.getPrototypeOf(async function () { }).constructor;
+            try {
+                const runner = new AsyncFunction(
+                    'account', 'password', 'accountField', 'passwordField', 'submitButton', code
+                );
+                // 自訂腳本可能永遠 pending 或拋錯，讓它在背景執行，不阻塞登入流程
+                runner(
+                    context.account,
+                    context.password,
+                    context.accountField,
+                    context.passwordField,
+                    context.submitButton
+                ).catch(error => {
+                    console.error('[AutoLogin] 自訂腳本執行錯誤:', error);
+                });
+            } catch (error) {
+                console.error('[AutoLogin] 自訂腳本編譯錯誤:', error);
+            }
+        }
+
+        async function fillCredentials(fields, credentials, account, options = {}) {
+            const { autoSubmit = true, runScript = true } = options;
+
+            await HumanInput.typeText(fields.accountField, credentials.account);
+            await HumanInput.typeText(fields.passwordField, credentials.password);
+
+            if (autoSubmit && account.mode === 'autofill' && account.autoLoginAfterFill) {
+                await HumanInput.submit(fields);
+            }
+
+            if (!runScript) return;
+
+            runCustomScript(account.customLoginScript, {
+                account: credentials.account,
+                password: credentials.password,
+                accountField: fields.accountField,
+                passwordField: fields.passwordField,
+                submitButton: fields.submitButton
+            });
+        }
+
+        function presentCredentials(account, fields, credentials, options = {}) {
+            if (account.mode === 'autofill') {
+                return fillCredentials(fields, credentials, account, options);
+            }
+
+            LoginPrompt.showCredentials({
+                account: credentials.account,
+                password: credentials.password,
+                allowFill: true,
+                onFillClick: () => fillCredentials(fields, credentials, account)
+            });
+            return Promise.resolve();
+        }
+
+        async function handleDecryptedCredentials(account, fields, accountText, passwordText, options) {
+            try {
+                await presentCredentials(account, fields, { account: accountText, password: passwordText }, options);
+            } catch (error) {
+                console.error('[AutoLogin] 使用解密後的帳密登入失敗:', error);
+            }
+        }
+
+        async function attempt(options = {}) {
+            if (inProgress) return;
+
+            const account = Account.get();
+            if (!account) return;
+
+            const fields = LoginFields.find();
+            if (!fields?.accountField || !fields?.passwordField) return;
+
+            inProgress = true;
+            stop();
+
+            try {
+                if (!account.encryptedMode) {
+                    const passphrase = await Crypto.getDefaultPassphrase(Lib.$domain);
+                    const credentials = await Crypto.decryptPair(account, passphrase);
+                    await presentCredentials(account, fields, credentials, options);
+                    return;
+                }
+
+                if (account.saveKey) {
+                    const savedKey = KeyVault.get();
+                    if (savedKey) {
+                        try {
+                            const credentials = await Crypto.decryptPair(account, savedKey);
+                            await presentCredentials(account, fields, credentials, options);
+                            return;
+                        } catch (error) {
+                            console.warn('[AutoLogin] 保存金鑰失效，改為手動輸入金鑰');
+                        }
+                    }
+                }
+
+                LoginPrompt.showDecrypt(account, (accountText, passwordText) => {
+                    return handleDecryptedCredentials(account, fields, accountText, passwordText, options);
+                });
+            } catch (error) {
+                console.error('[AutoLogin] 登入嘗試失敗:', error);
+            } finally {
+                inProgress = false;
+            }
+        }
+
+        function start() {
+            if (observer) return;
+
+            Lib.observer(document.body, () => attempt(), {
+                throttle: 1000,
+                attributes: false
+            }, ({ ob }) => {
+                observer = ob;
+            });
+        }
+
+        function stop() {
+            observer?.disconnect();
+            observer = null;
+        }
+
+        function restart() {
+            if (!Account.get() || inProgress) return;
+            start();
+            attempt();
+        }
+
+        function afterSave() {
+            const account = Account.get();
+            if (!account || inProgress) return;
+
+            // 保存後不主動提示、不自動送出，也不執行自訂腳本；下次載入頁面再依設定運作
+            stop();
+            if (account.mode !== 'autofill') return;
+            if (account.encryptedMode && (!account.saveKey || !KeyVault.get())) return;
+
+            attempt({ autoSubmit: false, runScript: false });
+        }
+
+        return { start, stop, restart, afterSave };
+    })();
+
+    /* ======================================================================
+     * 帳號管理面板
+     * ==================================================================== */
+
+    function createAccountPanel() {
+        let state = null;
+        let opening = false;
+
+        function makeDraggable(panelElement, handleElement, onDragEnd) {
+            let dragging = false;
+            let startX = 0;
+            let startY = 0;
+            let startLeft = 0;
+            let startTop = 0;
+
+            handleElement.addEventListener('pointerdown', event => {
+                if (event.target.closest(`.${Namespace}-close-btn`)) return;
+
+                const rect = panelElement.getBoundingClientRect();
+                dragging = true;
+                startX = event.clientX;
+                startY = event.clientY;
+                startLeft = rect.left;
+                startTop = rect.top;
+
+                panelElement.style.transform = 'none';
+                panelElement.style.left = `${startLeft}px`;
+                panelElement.style.top = `${startTop}px`;
+                handleElement.setPointerCapture(event.pointerId);
+            });
+
+            handleElement.addEventListener('pointermove', event => {
+                if (!dragging) return;
+
+                const nextLeft = startLeft + event.clientX - startX;
+                const nextTop = startTop + event.clientY - startY;
+                const maxLeft = window.innerWidth - 40;
+                const maxTop = window.innerHeight - 40;
+
+                panelElement.style.left = `${Math.min(Math.max(nextLeft, -panelElement.offsetWidth + 60), maxLeft)}px`;
+                panelElement.style.top = `${Math.min(Math.max(nextTop, 0), maxTop)}px`;
+            });
+
+            ['pointerup', 'pointercancel'].forEach(type => {
+                handleElement.addEventListener(type, () => {
+                    if (!dragging) return;
+                    dragging = false;
+
+                    const left = parseFloat(panelElement.style.left);
+                    const top = parseFloat(panelElement.style.top);
+                    onDragEnd?.({
+                        left: Number.isFinite(left) ? left : null,
+                        top: Number.isFinite(top) ? top : null
                     });
                 });
-            }
-        } catch (e) {
-            console.error('[UAL] 處理登入偵測時發生錯誤:', e);
-        } finally {
-            // 允許之後頁面動態改變時重新偵測（例如換頁但未整頁刷新）
-            setTimeout(() => { handledOnce = false; }, 3000);
+            });
         }
+
+        function makeResizable(panelElement, handleElement, onResizeEnd) {
+            let resizing = false;
+            let startX = 0;
+            let startY = 0;
+            let startWidth = 0;
+            let startHeight = 0;
+
+            handleElement.addEventListener('pointerdown', event => {
+                const rect = panelElement.getBoundingClientRect();
+                resizing = true;
+                startX = event.clientX;
+                startY = event.clientY;
+                startWidth = rect.width;
+                startHeight = rect.height;
+                handleElement.setPointerCapture(event.pointerId);
+                event.stopPropagation();
+            });
+
+            handleElement.addEventListener('pointermove', event => {
+                if (!resizing) return;
+
+                const nextWidth = Math.max(360, startWidth + event.clientX - startX);
+                const nextHeight = Math.max(220, startHeight + event.clientY - startY);
+                panelElement.style.setProperty(`--${Namespace}-panel-w`, `${nextWidth}px`);
+                panelElement.style.maxHeight = `${nextHeight}px`;
+            });
+
+            ['pointerup', 'pointercancel'].forEach(type => {
+                handleElement.addEventListener(type, () => {
+                    if (!resizing) return;
+                    resizing = false;
+                    onResizeEnd?.({ width: panelElement.offsetWidth, height: panelElement.offsetHeight });
+                });
+            });
+        }
+
+        async function loadAccount() {
+            const stored = Account.getStored();
+            if (!stored) return { ...Account.template(), url: Account.currentUrl(), _locked: false };
+
+            const current = { ...Account.template(), ...stored, _locked: false };
+            try {
+                const passphrase = stored.encryptedMode
+                    ? (stored.saveKey ? KeyVault.get() : null)
+                    : await Crypto.getDefaultPassphrase(Lib.$domain);
+
+                if (!passphrase) {
+                    current.account = '';
+                    current.password = '';
+                    current._locked = true;
+                    return current;
+                }
+
+                const credentials = await Crypto.decryptPair(stored, passphrase);
+                current.account = credentials.account;
+                current.password = credentials.password;
+            } catch (error) {
+                console.warn('[AutoLogin] 無法自動解密帳號資料:', error);
+                current.account = '';
+                current.password = '';
+                current._locked = true;
+            }
+
+            return current;
+        }
+
+        async function open() {
+            if (state) {
+                state.panelElement.style.display = 'flex';
+                return;
+            }
+            if (opening) return;
+
+            opening = true;
+            try {
+                const { host, shadow } = createUI.shadowHost('panel');
+                const styleConfig = Appearance.load();
+                const current = await loadAccount();
+                let encryptedSource = Account.getStored();
+                const homeRefs = {
+                    container: null,
+                    accountInput: null,
+                    passwordInput: null,
+                    keyInput: null,
+                    keyWrap: null
+                };
+
+                let panelElement = null;
+                let advancedEditorHandle = null;
+                let showAdvancedEditor = null;
+                let refreshSettingsStatus = null;
+
+                function readPlainCredentials() {
+                    return {
+                        account: (homeRefs.accountInput?.value ?? '').trim(),
+                        password: homeRefs.passwordInput?.value ?? ''
+                    };
+                }
+
+                function applyBehaviorSettings() {
+                    Account.updateConfig({
+                        mode: current.mode,
+                        autoLoginAfterFill: current.autoLoginAfterFill
+                    });
+                    refreshSettingsStatus?.();
+                }
+
+                async function persistAccount() {
+                    const { account, password } = readPlainCredentials();
+                    if (!account || !password) {
+                        alert('請先輸入帳號與密碼再保存');
+                        return;
+                    }
+
+                    let passphrase = '';
+                    if (current.encryptedMode) {
+                        passphrase = homeRefs.keyInput?.value || '';
+                        if (!passphrase) {
+                            alert('已啟用自訂加密金鑰，請先輸入金鑰');
+                            return;
+                        }
+                    }
+
+                    let encryptedResult;
+                    try {
+                        if (!passphrase) passphrase = await Crypto.getDefaultPassphrase(Lib.$domain);
+                        encryptedResult = await Crypto.encryptPair(account, password, passphrase);
+                    } catch (error) {
+                        console.error('[AutoLogin] 加密帳號資料失敗:', error);
+                        alert('加密失敗，此頁面可能不支援 Web Crypto（需 HTTPS）');
+                        return;
+                    }
+
+                    const data = {
+                        url: current.url || Account.currentUrl(),
+                        account: encryptedResult.account,
+                        password: encryptedResult.password,
+                        encryptedMode: current.encryptedMode,
+                        saveKey: current.encryptedMode ? current.saveKey : false,
+                        encMeta: encryptedResult.encMeta,
+                        mode: current.mode,
+                        autoLoginAfterFill: current.autoLoginAfterFill,
+                        customLoginScript: current.customLoginScript
+                    };
+
+                    Account.save(data);
+                    encryptedSource = { ...data };
+                    Object.assign(current, data, { account, password, _locked: false });
+
+                    if (current.encryptedMode && current.saveKey) KeyVault.set(passphrase);
+                    else KeyVault.remove();
+
+                    renderHome(homeRefs.container);
+                    LoginFlow.afterSave();
+
+                    alert('已保存此帳號設定');
+                }
+
+                function saveCustomScript(script) {
+                    current.customLoginScript = script;
+                    if (Account.updateConfig({ customLoginScript: script })) {
+                        alert('已保存腳本');
+                        return;
+                    }
+
+                    alert('尚未保存帳號，腳本會在主頁保存帳號時一併寫入');
+                }
+
+                function renderKeySection() {
+                    const keyWrap = homeRefs.keyWrap;
+                    if (!keyWrap) return;
+
+                    keyWrap.innerHTML = '';
+                    homeRefs.keyInput = null;
+                    if (!current.encryptedMode) return;
+
+                    const keyField = createUI.textInput({
+                        label: '自訂加密金鑰',
+                        type: 'password',
+                        placeholder: current._locked ? '輸入金鑰以解密目前資料' : '輸入金鑰以加密 / 解密'
+                    });
+                    if (current.saveKey) {
+                        keyField._input.value = KeyVault.get() || '';
+                    }
+                    homeRefs.keyInput = keyField._input;
+                    keyWrap.appendChild(keyField);
+
+                    keyWrap.appendChild(createUI.button('🔓 使用此金鑰解密', {
+                        onClick: async () => {
+                            if (!encryptedSource?.encMeta) {
+                                alert('目前尚無加密資料');
+                                return;
+                            }
+                            try {
+                                const credentials = await Crypto.decryptPair(encryptedSource, keyField._input.value);
+                                homeRefs.accountInput.value = credentials.account;
+                                homeRefs.passwordInput.value = credentials.password;
+                                current.account = credentials.account;
+                                current.password = credentials.password;
+                                current._locked = false;
+                                alert('解密成功，已帶入表單');
+                            } catch (error) {
+                                alert('解密失敗，金鑰錯誤或資料已損毀');
+                            }
+                        }
+                    }));
+                }
+
+                function deleteCurrentAccount() {
+                    if (!confirm('確定要刪除這組帳號設定？')) return;
+
+                    Account.remove();
+                    LoginFlow.stop();
+                    advancedEditorHandle?.dispose();
+                    advancedEditorHandle = null;
+                    host.remove();
+                    state = null;
+                    alert('已刪除');
+                }
+
+                /* ---------------- 主頁 ---------------- */
+                function renderHome(container) {
+                    container.innerHTML = '';
+                    homeRefs.container = container;
+
+                    container.appendChild(Lib.createElement('div', {
+                        class: `${Namespace}-hint`,
+                        text: `目前網址：${location.hostname}${location.pathname}`
+                    }));
+
+                    const accountField = createUI.textInput({
+                        label: '帳號',
+                        value: current.account || '',
+                        onInput: value => current.account = value
+                    });
+                    homeRefs.accountInput = accountField._input;
+
+                    let passwordVisible = false;
+                    const passwordField = createUI.textInput({
+                        label: '密碼',
+                        type: 'password',
+                        value: current.password || '',
+                        onInput: value => current.password = value,
+                        iconBtn: {
+                            text: '👁',
+                            title: '顯示 / 隱藏密碼',
+                            onClick: (button, input) => {
+                                passwordVisible = !passwordVisible;
+                                input.type = passwordVisible ? 'text' : 'password';
+                            }
+                        }
+                    });
+                    homeRefs.passwordInput = passwordField._input;
+
+                    const keyWrap = Lib.createElement('div');
+                    homeRefs.keyWrap = keyWrap;
+
+                    container.append(accountField, passwordField);
+                    if (current._locked) {
+                        container.appendChild(Lib.createElement('div', {
+                            class: `${Namespace}-hint`,
+                            text: '這組帳號資料已加密，請先輸入金鑰解密，或直接輸入新的帳號密碼。'
+                        }));
+                    }
+                    container.appendChild(keyWrap);
+                    renderKeySection();
+
+                    const buttonRow = Lib.createElement('div', { class: `${Namespace}-btn-row` });
+                    buttonRow.appendChild(createUI.button('💾 保存', { variant: 'primary', onClick: persistAccount }));
+                    if (Account.getStored()) {
+                        buttonRow.appendChild(createUI.button('🗑 刪除此帳號', { variant: 'danger', onClick: deleteCurrentAccount }));
+                    }
+                    container.appendChild(buttonRow);
+                }
+
+                /* ---------------- 功能設置 ---------------- */
+                function renderSettings(container) {
+                    container.innerHTML = '';
+
+                    const statusHint = Lib.createElement('div', { class: `${Namespace}-hint` });
+                    refreshSettingsStatus = () => {
+                        statusHint.textContent = Account.getStored()
+                            ? '設定修改後會立即套用'
+                            : '尚未保存帳號，以下設定會在保存帳號時一併寫入';
+                    };
+                    refreshSettingsStatus();
+                    container.appendChild(statusHint);
+
+                    const modeGroup = Lib.createElement('div', { class: `${Namespace}-radio-group` });
+                    [['autofill', '自動填入'], ['autoprompt', '自動提示']].forEach(([value, label]) => {
+                        const radio = Lib.createElement('input', {
+                            type: 'radio',
+                            name: `${Namespace}-mode`,
+                            value
+                        });
+                        radio.checked = current.mode === value;
+                        radio.addEventListener('change', () => {
+                            if (!radio.checked) return;
+                            current.mode = value;
+                            refreshAutoLoginState();
+                            applyBehaviorSettings();
+                        });
+
+                        const item = Lib.createElement('label', { class: `${Namespace}-radio-item` });
+                        item.append(radio, Lib.createElement('span', { text: label }));
+                        modeGroup.appendChild(item);
+                    });
+
+                    const modeField = Lib.createElement('div', { class: `${Namespace}-field` });
+                    modeField.append(
+                        Lib.createElement('label', { class: `${Namespace}-label`, text: '偵測到登入欄位時的行為（二選一）' }),
+                        modeGroup
+                    );
+                    container.appendChild(modeField);
+
+                    const autoLoginSwitch = createUI.switch({
+                        checked: current.autoLoginAfterFill,
+                        onChange: value => {
+                            current.autoLoginAfterFill = value;
+                            applyBehaviorSettings();
+                        }
+                    });
+                    const autoLoginRow = createUI.row({
+                        label: '填入後自動點擊登入',
+                        desc: '僅在「自動填入」模式下生效',
+                        control: autoLoginSwitch
+                    });
+                    container.appendChild(autoLoginRow);
+
+                    const saveKeySwitch = createUI.switch({
+                        checked: current.saveKey,
+                        onChange: value => current.saveKey = value
+                    });
+                    const saveKeyRow = createUI.row({
+                        label: '保存金鑰於此網站',
+                        desc: '保存後可自動解密並自動填入 / 登入；不保存則每次需手動輸入金鑰',
+                        control: saveKeySwitch
+                    });
+
+                    function refreshAutoLoginState() {
+                        const disabled = current.mode !== 'autofill';
+                        autoLoginSwitch._input.disabled = disabled;
+                        autoLoginRow.style.opacity = disabled ? '.5' : '1';
+                    }
+
+                    function refreshSaveKeyRow() {
+                        saveKeyRow.style.display = current.encryptedMode ? 'flex' : 'none';
+                    }
+
+                    const encryptionSwitch = createUI.switch({
+                        checked: current.encryptedMode,
+                        onChange: value => {
+                            current.encryptedMode = value;
+                            if (value && current.mode === 'autofill') {
+                                current.mode = 'autoprompt';
+                                modeGroup.querySelectorAll('input').forEach(radio => {
+                                    radio.checked = radio.value === current.mode;
+                                });
+                            }
+                            if (!value) {
+                                current.saveKey = false;
+                                saveKeySwitch._input.checked = false;
+                            }
+                            refreshAutoLoginState();
+                            refreshSaveKeyRow();
+                            renderKeySection();
+                        }
+                    });
+
+                    container.appendChild(Lib.createElement('hr', {
+                        style: `border-color: var(--${Namespace}-border); opacity: .4; margin: 14px 0;`
+                    }));
+                    container.appendChild(createUI.row({
+                        label: '啟用自訂加密金鑰',
+                        desc: '啟用後將強制改為「自動提示」模式（無法背景自動登入，除非保存金鑰）',
+                        control: encryptionSwitch
+                    }));
+                    container.appendChild(Lib.createElement('div', {
+                        class: `${Namespace}-hint`,
+                        text: '加密與金鑰設定不會即時套用，需回到主頁按「保存」才會生效'
+                    }));
+                    container.appendChild(saveKeyRow);
+
+                    refreshAutoLoginState();
+                    refreshSaveKeyRow();
+                }
+
+                /* ---------------- 自訂腳本 ---------------- */
+                function renderAdvanced(container) {
+                    container.innerHTML = '';
+
+                    container.appendChild(Lib.createElement('div', {
+                        class: `${Namespace}-hint`,
+                        text: '腳本會在自動填入（含自動點擊登入）之後執行，用來處理額外的機器人驗證或登入提問\n內容以 async function 執行'
+                    }));
+
+                    const editorMount = Lib.createElement('div', { class: `${Namespace}-script-editor` });
+                    container.appendChild(editorMount);
+
+                    const buttonRow = Lib.createElement('div', { class: `${Namespace}-btn-row` });
+                    buttonRow.appendChild(createUI.button('💾 保存腳本', {
+                        variant: 'primary',
+                        onClick: () => saveCustomScript(current.customLoginScript)
+                    }));
+                    container.appendChild(buttonRow);
+
+                    showAdvancedEditor = () => {
+                        if (advancedEditorHandle) return;
+                        advancedEditorHandle = ScriptEditor.create(editorMount, {
+                            initialValue: current.customLoginScript,
+                            dark: styleConfig.theme.mode === 'dark',
+                            onChange: value => current.customLoginScript = value,
+                            onSave: value => saveCustomScript(value)
+                        });
+                    };
+                }
+
+                /* ---------------- 菜單設置 ---------------- */
+                function renderMenu(container) {
+                    container.innerHTML = '';
+
+                    const themeGroup = Lib.createElement('div', { class: `${Namespace}-radio-group` });
+                    [['default', '預設主題'], ['custom', '自訂主題']].forEach(([value, label]) => {
+                        const radio = Lib.createElement('input', {
+                            type: 'radio',
+                            name: `${Namespace}-theme-mode`,
+                            value
+                        });
+                        radio.checked = value === 'custom'
+                            ? styleConfig.theme.mode === 'custom'
+                            : styleConfig.theme.mode !== 'custom';
+                        radio.addEventListener('change', () => {
+                            if (!radio.checked) return;
+
+                            styleConfig.theme.mode = value === 'custom' ? 'custom' : 'light';
+                            Appearance.saveTheme(styleConfig.theme);
+                            Appearance.apply(host, styleConfig.theme);
+                            advancedEditorHandle?.setTheme(styleConfig.theme.mode === 'dark');
+                            renderMenu(container);
+                        });
+
+                        const item = Lib.createElement('label', { class: `${Namespace}-radio-item` });
+                        item.append(radio, Lib.createElement('span', { text: label }));
+                        themeGroup.appendChild(item);
+                    });
+
+                    const themeField = Lib.createElement('div', { class: `${Namespace}-field` });
+                    themeField.append(
+                        Lib.createElement('label', { class: `${Namespace}-label`, text: '主題模式' }),
+                        themeGroup
+                    );
+                    container.appendChild(themeField);
+
+                    if (styleConfig.theme.mode !== 'custom') {
+                        const darkSwitch = createUI.switch({
+                            checked: styleConfig.theme.mode === 'dark',
+                            onChange: value => {
+                                styleConfig.theme.mode = value ? 'dark' : 'light';
+                                Appearance.saveTheme(styleConfig.theme);
+                                Appearance.apply(host, styleConfig.theme);
+                                advancedEditorHandle?.setTheme(value);
+                            }
+                        });
+                        container.appendChild(createUI.row({ label: '暗黑模式', control: darkSwitch }));
+                        return;
+                    }
+
+                    [
+                        ['bg', '背景色', '#ffffff'],
+                        ['bg-2', '次要背景', '#f4f5f7'],
+                        ['fg', '文字色', '#1f2328'],
+                        ['accent', '強調色', '#3b82f6'],
+                        ['border', '邊框色', '#e2e4e8']
+                    ].forEach(([key, label, fallback]) => {
+                        const input = Lib.createElement('input', {
+                            type: 'color',
+                            value: styleConfig.theme.vars[key] || fallback,
+                            style: 'width: 44px; height: 30px; border: none; background: none; cursor: pointer;'
+                        });
+                        input.addEventListener('input', () => {
+                            styleConfig.theme.vars[key] = input.value;
+                            Appearance.saveTheme(styleConfig.theme);
+                            Appearance.apply(host, styleConfig.theme);
+                        });
+                        container.appendChild(createUI.row({ label, control: input }));
+                    });
+                }
+
+                const tabs = createUI.tabs([
+                    { key: 'home', label: '主頁', render: renderHome },
+                    { key: 'settings', label: '功能設置', render: renderSettings, onShow: () => refreshSettingsStatus?.() },
+                    { key: 'advanced', label: '自訂腳本', render: renderAdvanced, onShow: () => showAdvancedEditor?.() },
+                    { key: 'menu', label: '菜單設置', render: renderMenu }
+                ]);
+
+                const closeButton = Lib.createElement('button', {
+                    class: `${Namespace}-close-btn`,
+                    type: 'button',
+                    title: '關閉',
+                    text: '✕'
+                });
+                closeButton.addEventListener('click', () => { panelElement.style.display = 'none'; });
+
+                const handle = Lib.createElement('div', { class: `${Namespace}-handle` });
+                handle.append(
+                    Lib.createElement('span', { class: `${Namespace}-title`, text: '🔐 帳號管理面板' }),
+                    closeButton
+                );
+
+                const resizeHandle = Lib.createElement('div', {
+                    class: `${Namespace}-resize-handle`,
+                    html: '<svg viewBox="0 0 16 16"><path d="M16 16H10L16 10Z" fill="currentColor"/><path d="M16 8L8 16" stroke="currentColor" stroke-width="1.2"/></svg>'
+                });
+
+                panelElement = Lib.createElement('div', { class: `${Namespace}-panel` });
+                panelElement.append(handle, tabs, resizeHandle);
+
+                if (styleConfig.panel.w) {
+                    panelElement.style.setProperty(`--${Namespace}-panel-w`, `${styleConfig.panel.w}px`);
+                }
+                if (styleConfig.panel.h) {
+                    panelElement.style.maxHeight = `${styleConfig.panel.h}px`;
+                }
+                if (styleConfig.panel.x !== null) {
+                    panelElement.style.left = `${styleConfig.panel.x}px`;
+                    panelElement.style.transform = 'none';
+                }
+                if (styleConfig.panel.y !== null) {
+                    panelElement.style.top = `${styleConfig.panel.y}px`;
+                }
+
+                Appearance.apply(host, styleConfig.theme);
+                shadow.appendChild(panelElement);
+
+                makeDraggable(panelElement, handle, ({ left, top }) => {
+                    styleConfig.panel = { ...styleConfig.panel, x: left, y: top };
+                    Appearance.savePosition(left, top);
+                });
+                makeResizable(panelElement, resizeHandle, ({ width, height }) => {
+                    styleConfig.panel = { ...styleConfig.panel, w: width, h: height };
+                    Appearance.saveSize(width, height);
+                });
+
+                state = { host, panelElement };
+            } catch (error) {
+                console.error('[AutoLogin] 建立帳號管理面板失敗:', error);
+            } finally {
+                opening = false;
+            }
+        }
+
+        return { open };
     }
 
+    const AccountPanel = createAccountPanel();
+
     /* ======================================================================
-     * 12. 進場邏輯
+     * 啟動
      * ==================================================================== */
 
     function bootstrap() {
-        try {
-            if (typeof GM_registerMenuCommand === 'function') {
-                GM_registerMenuCommand('🔐 開啟帳號管理面板', () => openPanel());
-            }
-        } catch (e) { console.error('[UAL] 選單註冊失敗:', e); }
+        Lib.regMenu({
+            '🔐 開啟帳號管理面板': () => AccountPanel.open()
+        }, { name: 'AutoLogin' });
 
-        const throttled = throttle(() => { handleDetection(); }, 1000);
-        handleDetection();
-        const observer = new MutationObserver(throttled);
-        observer.observe(document.body, { childList: true, subtree: true });
+        LoginFlow.restart();
     }
+
+    bootstrap();
+
 })();
