@@ -69,98 +69,165 @@ function Main {
         WindowStartupLocation="CenterScreen"
         SizeToContent="WidthAndHeight"
         ResizeMode="CanResize"
-        Background="#2B2B2B"
-        Foreground="#A9B7C6"
-        FontFamily="Microsoft JhengHei UI"
+        Background="#9BDCF5"
+        Foreground="#5B3A29"
+        FontFamily="Cubic 11, Microsoft JhengHei UI"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
         MinWidth="550">
     <Window.Resources>
         <!-- Style for the main action buttons -->
         <Style TargetType="Button" x:Key="ActionButton">
-            <Setter Property="Background" Value="#008080"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="FontSize" Value="16"/>
+            <Setter Property="Foreground" Value="#5B3A29"/>
+            <Setter Property="FontSize" Value="18"/>
             <Setter Property="FontWeight" Value="Bold"/>
-            <Setter Property="Margin" Value="10"/>
-            <Setter Property="Padding" Value="15,8"/>
-            <Setter Property="MinWidth" Value="130"/>
+            <Setter Property="Margin" Value="0,6"/>
+            <Setter Property="Width" Value="260"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}" CornerRadius="5">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Grid x:Name="Root" Background="Transparent">
+                            <!-- 缺角的像素外框 -->
+                            <Border Background="#5B3A29" Margin="4,0"/>
+                            <Border Background="#5B3A29" Margin="0,4"/>
+                            <Border Margin="4" Background="{TemplateBinding Background}"/>
+                            <Border x:Name="Shine" Margin="4" Background="White" Opacity="0"/>
+                            <Border Margin="4" BorderBrush="#80FFFFFF" BorderThickness="4,4,0,0"/>
+                            <Border Margin="4" BorderBrush="#40000000" BorderThickness="0,0,4,4"/>
+                            <DockPanel Margin="16,13">
+                                <TextBlock x:Name="Arrow" DockPanel.Dock="Left" Text="▶" Width="24" Visibility="Hidden" VerticalAlignment="Center"/>
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,0,24,0"/>
+                            </DockPanel>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Arrow" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="Shine" Property="Opacity" Value="0.25"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Arrow" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Root" Property="RenderTransform">
+                                    <Setter.Value>
+                                        <TranslateTransform Y="3"/>
+                                    </Setter.Value>
+                                </Setter>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Style for the folder icon buttons -->
+        <Style TargetType="Button" x:Key="FolderButton">
+            <Setter Property="Background" Value="#F6C35B"/>
+            <Setter Property="Width" Value="52"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="#5B3A29" BorderThickness="3,0,0,0">
+                            <!-- 像素資料夾圖示 -->
+                            <Path Data="M0,0 H10 V4 H24 V18 H0 Z" Fill="#FFF0C2" Stroke="#5B3A29" StrokeThickness="2"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
             <Style.Triggers>
                 <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#009696"/>
+                    <Setter Property="Background" Value="#FFDD8A"/>
                 </Trigger>
             </Style.Triggers>
         </Style>
 
-        <!-- Style for the folder icon buttons -->
-        <Style TargetType="Button" x:Key="FolderButton" BasedOn="{StaticResource ActionButton}">
-             <Setter Property="Background" Value="#3C3F41"/>
-             <Setter Property="Width" Value="40"/>
-             <Setter Property="MinWidth" Value="40"/>
-             <Setter Property="FontSize" Value="14"/>
-             <Setter Property="Margin" Value="0"/>
-             <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}" CornerRadius="0,5,5,0">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-             <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#4E5254"/>
-                </Trigger>
-            </Style.Triggers>
+        <!-- 路徑欄位外框 -->
+        <Style TargetType="Border" x:Key="PathFrame">
+            <Setter Property="Background" Value="#FFFAE6"/>
+            <Setter Property="BorderBrush" Value="#5B3A29"/>
+            <Setter Property="BorderThickness" Value="3"/>
         </Style>
 
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#5B3A29"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="8,8"/>
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
     </Window.Resources>
 
-    <StackPanel Margin="20">
-        
-        <!-- Backup Path Input -->
-        <TextBlock Text="備份路徑:" FontWeight="Bold" FontSize="16" Margin="0,0,0,5"/>
-        <Border BorderBrush="#3C3F41" BorderThickness="1" CornerRadius="5" Background="#3C3F41">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <TextBox Grid.Column="0" Text="$BackUpPath" IsReadOnly="True" Background="Transparent" BorderThickness="0" Padding="8,6" VerticalContentAlignment="Center" FontSize="16" FontWeight="Bold" Foreground="{Binding RelativeSource={RelativeSource AncestorType=Window}, Path=Foreground}"/>
-                <Button Grid.Column="1" Name="OpenBackUpPath" Content="📁" Style="{StaticResource FolderButton}"/>
-            </Grid>
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="32"/>
+        </Grid.RowDefinitions>
+
+        <!-- 草地與泥土 -->
+        <Grid Grid.Row="1">
+            <Rectangle Fill="#A9713F"/>
+            <Rectangle Height="16" VerticalAlignment="Top">
+                <Rectangle.Fill>
+                    <DrawingBrush TileMode="Tile" Viewport="0,0,24,16" ViewportUnits="Absolute" Viewbox="0,0,24,16" ViewboxUnits="Absolute">
+                        <DrawingBrush.Drawing>
+                            <GeometryDrawing Brush="#6CC24A" Geometry="M0,0 H24 V8 H20 V12 H16 V8 H12 V16 H8 V8 H4 V12 H0 Z"/>
+                        </DrawingBrush.Drawing>
+                    </DrawingBrush>
+                </Rectangle.Fill>
+            </Rectangle>
+        </Grid>
+
+        <!-- 木框對話視窗 -->
+        <Border Margin="20,20,20,16" BorderBrush="#5B3A29" BorderThickness="4" VerticalAlignment="Top">
+            <Border BorderBrush="#D98E48" BorderThickness="8">
+                <Border BorderBrush="#5B3A29" BorderThickness="3" Background="#FFF0C2">
+                    <StackPanel Margin="20,16">
+
+                        <Border Background="#D98E48" BorderBrush="#5B3A29" BorderThickness="3" HorizontalAlignment="Center" Padding="24,6" Margin="0,0,0,14">
+                            <TextBlock Text="★ 冒險紀錄簿 ★" FontSize="22" FontWeight="Bold" Foreground="#FFFAE6"/>
+                        </Border>
+
+                        <!-- Backup Path Input -->
+                        <TextBlock Text="◆ 備份路徑:" FontWeight="Bold" FontSize="16" Margin="0,0,0,5"/>
+                        <Border Style="{StaticResource PathFrame}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0" Text="$BackUpPath" IsReadOnly="True"/>
+                                <Button Grid.Column="1" Name="OpenBackUpPath" ToolTip="開啟備份資料夾" Style="{StaticResource FolderButton}"/>
+                            </Grid>
+                        </Border>
+
+                        <!-- Save Path Input -->
+                        <TextBlock Text="◆ 存檔路徑:" FontWeight="Bold" FontSize="16" Margin="0,15,0,5"/>
+                        <Border Style="{StaticResource PathFrame}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0" Text="$SavePath" IsReadOnly="True"/>
+                                <Button Grid.Column="1" Name="OpenSavePath" ToolTip="開啟存檔資料夾" Style="{StaticResource FolderButton}"/>
+                            </Grid>
+                        </Border>
+
+                        <!-- Main Action Buttons -->
+                        <StackPanel HorizontalAlignment="Center" Margin="0,18,0,0">
+                            <Button Name="BackupSave" Content="備份存檔" Background="#8FD45A" Style="{StaticResource ActionButton}"/>
+                            <Button Name="RestoreSave" Content="恢復存檔" Background="#FFB347" Style="{StaticResource ActionButton}"/>
+                        </StackPanel>
+
+                    </StackPanel>
+                </Border>
+            </Border>
         </Border>
-
-        <!-- Save Path Input -->
-        <TextBlock Text="存檔路徑:" FontWeight="Bold" FontSize="16" Margin="0,15,0,5"/>
-        <Border BorderBrush="#3C3F41" BorderThickness="1" CornerRadius="5" Background="#3C3F41">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <TextBox Grid.Column="0" Text="$SavePath" IsReadOnly="True" Background="Transparent" BorderThickness="0" Padding="8,6" VerticalContentAlignment="Center" FontSize="16" FontWeight="Bold" Foreground="{Binding RelativeSource={RelativeSource AncestorType=Window}, Path=Foreground}"/>
-                <Button Grid.Column="1" Name="OpenSavePath" Content="📁" Style="{StaticResource FolderButton}"/>
-            </Grid>
-        </Border>
-
-        <!-- Main Action Buttons -->
-        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,25,0,0">
-            <Button Name="BackupSave" Content="備份存檔" Style="{StaticResource ActionButton}"/>
-            <Button Name="RestoreSave" Content="恢復存檔" Style="{StaticResource ActionButton}"/>
-        </StackPanel>
-
-    </StackPanel>
+    </Grid>
 </Window>
 "@
 
@@ -170,7 +237,7 @@ function Main {
 
     $removeTarget = [System.Collections.Generic.HashSet[string]]::new(
         [string[]]@(
-            "Player.log", "Player-prev.log", "output_log.txt"
+            "Unity", "Player.log", "Player-prev.log", "output_log.txt"
         ),
         [System.StringComparer]::OrdinalIgnoreCase
     )
@@ -184,10 +251,10 @@ function Main {
         })
     $window.FindName("BackupSave").Add_Click({
             if (Test-Path $SavePath) {
-                Get-ChildItem -Path $SavePath -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                Get-ChildItem -Path $SavePath -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
                     if ($removeTarget.Contains($_.Name)) {
                         try {
-                            Remove-Item -Path $_.FullName -Force -ErrorAction Stop
+                            Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction Stop
                         }
                         catch {}
                     }
