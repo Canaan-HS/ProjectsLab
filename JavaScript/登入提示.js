@@ -58,7 +58,9 @@
             return result;
         };
 
-        function init() {
+        function init(accountKeys = []) {
+            keys.account = accountKeys.find(key => Lib.getV(key, null) != null) ?? keys.account;
+
             return ready ??= Promise.all(Object.entries(keys).map(async ([name, key]) => {
                 const stored = Lib.getV(key, null);
                 if (stored == null) return;
@@ -88,7 +90,19 @@
             return queue(() => Lib.delV(keys[name]));
         }
 
-        return { init, get, set, del };
+        async function setAccount(key, value) {
+            const old = keys.account;
+            keys.account = key;
+            try {
+                await set('account', value);
+            } catch (error) {
+                keys.account = old;
+                throw error;
+            }
+            if (old !== key) await queue(() => Lib.delV(old));
+        }
+
+        return { init, get, set, del, setAccount };
     })();
 
     // 一個網域只保存一組帳號，儲存鍵直接使用 hostname
@@ -108,9 +122,30 @@
             };
         }
 
-        function currentUrl() {
-            const url = new URL(Lib.$url);
-            return (url.origin + url.pathname).toLowerCase();
+        function scopeOptions() {
+            const host = Lib.$domain.toLowerCase();
+            const parts = host.split('.');
+            const list = [Lib.$domain];
+            // 排除 com.tw 這類公共後綴（簡易判斷，非完整清單）
+            const ownable = rest => rest.length >= 2
+                && !(rest.length === 2 && rest[1].length === 2 && /^(com|net|org|edu|gov|co|ac|idv|ne|or)$/.test(rest[0]));
+
+            if (!/^[\d.]+$/.test(host) && ownable(parts.slice(1))) {
+                if (/\d/.test(parts[0])) list.push([parts[0].replace(/\d+/g, '#'), ...parts.slice(1)].join('.'));
+                for (let i = 1; ownable(parts.slice(i)); i++) list.push(`*.${parts.slice(i).join('.')}`);
+            }
+
+            return list;
+        }
+
+        function buildUrl(scope, path) {
+            const host = scope === Lib.$domain ? Lib.$domain : scope;
+            const port = location.port ? `:${location.port}` : '';
+            return `${location.protocol}//${host}${port}${path}`.toLowerCase();
+        }
+
+        function currentUrl(scope = Lib.$domain) {
+            return buildUrl(scope, new URL(Lib.$url).pathname);
         }
 
         function getStored() {
@@ -122,7 +157,10 @@
             const data = getStored();
             if (!data) return null;
 
-            return currentUrl().startsWith(data.url) ? data : null;
+            const current = currentUrl(data.scope);
+            const base = data.url.endsWith('/') ? data.url : `${data.url}/`;
+            // /log 不應匹配到 /logout
+            return current === data.url || current.startsWith(base) || current.startsWith(`${data.url};`) ? data : null;
         }
 
         function updateConfig(patch) {
@@ -130,14 +168,14 @@
             if (!stored) return false;
 
             Store.set('account', { ...stored, ...patch })
-                .catch(error => console.error('[AutoLogin] 保存設定失敗:', error));
+                .catch(error => console.error('[Password Manager] 保存設定失敗:', error));
             return true;
         }
 
         async function unlock(entry, passphrase) {
             const master = !entry.encryptedMode
-                ? await Crypto.master(null, entry.salt)
-                : passphrase ? await Crypto.master(passphrase, entry.salt) : entry.key;
+                ? await Crypto.master(null, entry.salt, entry.scope)
+                : passphrase ? await Crypto.master(passphrase, entry.salt, entry.scope) : entry.key;
 
             if (!master) throw new Error('尚未提供解密金鑰');
             return Crypto.open(entry, master);
@@ -154,7 +192,7 @@
             try {
                 return { ...stored, ...await unlock(stored, passphrase), _locked: false };
             } catch (error) {
-                console.warn('[AutoLogin] 無法解密帳號資料:', error);
+                console.warn('[Password Manager] 無法解密帳號資料:', error);
                 return locked;
             }
         }
@@ -162,26 +200,27 @@
         // 寫：加密 → 壓縮 → 存
         async function write(config, account, password, passphrase) {
             let { salt, key } = config;
+            const scope = config.scope ?? Lib.$domain;
 
             if (!config.encryptedMode) {
                 salt = Crypto.randomSalt();
-                key = await Crypto.master(null, salt);
+                key = await Crypto.master(null, salt, scope);
             } else if (passphrase) {
                 salt = Crypto.randomSalt();
-                key = await Crypto.master(passphrase, salt);
+                key = await Crypto.master(passphrase, salt, scope);
             } else if (!key) {
                 throw new Error('尚未提供加密金鑰');
             }
 
-            const sealed = await Crypto.seal(account, password, key);
-            return Store.set('account', { ...config, ...sealed, salt, key: config.saveKey ? key : null });
+            const sealed = await Crypto.seal(account, password, key, scope);
+            return Store.setAccount(scope, { ...config, ...sealed, salt, key: config.saveKey ? key : null });
         }
 
         function remove() {
             Store.del('account');
         }
 
-        return { template, currentUrl, getStored, get, updateConfig, unlock, read, write, remove };
+        return { template, scopeOptions, buildUrl, currentUrl, getStored, get, updateConfig, unlock, read, write, remove };
     })();
 
     /* ======================================================================
@@ -347,6 +386,13 @@
             .${Namespace}-script-editor.${Namespace}-script-editor-ready .${Namespace}-script-textarea {
                 display: none;
             }
+            .${Namespace}-handle, .${Namespace}-tabs { flex: none; }
+            .${Namespace}-tabs-wrap, .${Namespace}-tab-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+            .${Namespace}-tab-panel.active { flex: 1 1 auto; min-height: 0; }
+            .${Namespace}-tab-panel.${Namespace}-script-tab.active { display: flex; flex-direction: column; }
+            .${Namespace}-script-tab > * { flex: none; }
+            .${Namespace}-script-tab > .${Namespace}-script-editor { flex: 1 1 300px; height: auto; min-height: 48px; }
+            .${Namespace}-radio-group { flex-wrap: wrap; }
             @media (max-width: 480px) {
                 .${Namespace}-panel { width: 94vw !important; left: 3vw !important; transform: none !important; top: 8px !important; }
                 .${Namespace}-popup { width: 94vw !important; left: 50% !important; top: 50% !important; transform: translate(-50%, -50%) !important; }
@@ -356,7 +402,7 @@
 
         function save(patch) {
             Store.set('style', { ...Store.get('style', null), ...patch })
-                .catch(error => console.warn('[AutoLogin] 保存樣式失敗:', error));
+                .catch(error => console.warn('[Password Manager] 保存樣式失敗:', error));
         }
 
         function load() {
@@ -466,9 +512,9 @@
             });
         },
         tabs(tabDefinitions) {
-            const container = Lib.createElement('div');
+            const container = Lib.createElement('div', { class: `${Namespace}-tabs-wrap` });
             const tabBar = Lib.createElement(container, 'div', { class: `${Namespace}-tabs` });
-            const tabBody = Lib.createElement(container, 'div');
+            const tabBody = Lib.createElement(container, 'div', { class: `${Namespace}-tab-body` });
             const items = [];
 
             function activate(index) {
@@ -480,7 +526,9 @@
             }
 
             tabDefinitions.forEach((definition, index) => {
-                const panel = Lib.createElement(tabBody, 'div', { class: `${Namespace}-tab-panel` });
+                const panel = Lib.createElement(tabBody, 'div', {
+                    class: `${Namespace}-tab-panel ${definition.className || ''}`.trim()
+                });
                 definition.render(panel);
 
                 const button = Lib.createElement(tabBar, 'button', {
@@ -630,11 +678,11 @@
             description: "It-doesn't-offer-true-security. it-merely-ensures-that-the-data-isn't-stored-directly-in-plaintext."
         });
 
-        const aad = encoder.encode(
+        const aadOf = scope => encoder.encode(
             Lib.getFingerprint({
                 namespace: Namespace,
                 version: "v1",
-                description: `Storage of ${Lib.$domain} domain`
+                description: `Storage of ${scope} domain`
             })
         );
 
@@ -644,13 +692,13 @@
 
         // 金鑰層：口令 + 網域 → PBKDF2-SHA512 → 64 bytes 主金鑰（口令本身不會被保存或直接使用）
         // passphrase 為 null 時使用預設口令，只做混淆，不做慢速雜湊
-        async function master(passphrase, saltB64) {
+        async function master(passphrase, saltB64, scope = Lib.$domain) {
             if (!crypto.subtle) throw new Error('此頁面不支援 Web Crypto（需 HTTPS）');
 
             const custom = passphrase != null;
             const secret = custom ? passphrase.normalize('NFKC') : defaultSecret;
             const material = await crypto.subtle.importKey(
-                'raw', encoder.encode(`${Lib.$domain}\0${secret}`), 'PBKDF2', false, ['deriveBits']
+                'raw', encoder.encode(`${scope}\0${secret}`), 'PBKDF2', false, ['deriveBits']
             );
             const bits = await crypto.subtle.deriveBits(
                 { name: 'PBKDF2', salt: b64ToBuf(saltB64), iterations: custom ? rounds : 1, hash: 'SHA-512' },
@@ -660,10 +708,10 @@
         }
 
         // 子金鑰層：主金鑰 + 每次加密的隨機 nonce → HKDF，一次展開出 AES 金鑰與混淆用的位元流
-        async function subkeys(masterB64, nonceB64, size) {
+        async function subkeys(masterB64, nonceB64, size, scope) {
             const base = await crypto.subtle.importKey('raw', b64ToBuf(masterB64), 'HKDF', false, ['deriveBits']);
             const bits = await crypto.subtle.deriveBits(
-                { name: 'HKDF', hash: 'SHA-512', salt: b64ToBuf(nonceB64), info: aad },
+                { name: 'HKDF', hash: 'SHA-512', salt: b64ToBuf(nonceB64), info: aadOf(scope) },
                 base, (32 + size * 3) * 8
             );
             const bytes = new Uint8Array(bits);
@@ -718,23 +766,24 @@
         }
 
         // 加密層：pack → mix → AES-256-GCM（AAD 綁定網域與版本）
-        async function seal(account, password, masterB64) {
+        async function seal(account, password, masterB64, scope = Lib.$domain) {
             const nonce = bufToB64(random(16));
             const iv = random(12);
             const plain = pack(account, password);
-            const { key, stream } = await subkeys(masterB64, nonce, plain.length);
+            const { key, stream } = await subkeys(masterB64, nonce, plain.length, scope);
             const cipher = await crypto.subtle.encrypt(
-                { name: 'AES-GCM', iv, additionalData: aad }, key, mix(plain, stream, false)
+                { name: 'AES-GCM', iv, additionalData: aadOf(scope) }, key, mix(plain, stream, false)
             );
 
             return { nonce, iv: bufToB64(iv), data: bufToB64(cipher) };
         }
 
         async function open(entry, masterB64) {
+            const scope = entry.scope ?? Lib.$domain;
             const cipher = b64ToBuf(entry.data);
-            const { key, stream } = await subkeys(masterB64, entry.nonce, cipher.length - 16);
+            const { key, stream } = await subkeys(masterB64, entry.nonce, cipher.length - 16, scope);
             const mixed = new Uint8Array(await crypto.subtle.decrypt(
-                { name: 'AES-GCM', iv: b64ToBuf(entry.iv), additionalData: aad }, key, cipher
+                { name: 'AES-GCM', iv: b64ToBuf(entry.iv), additionalData: aadOf(scope) }, key, cipher
             ));
 
             return unpack(mix(mixed, stream, true));
@@ -758,6 +807,7 @@
         const accountMetaRegex = /user|acc|mail|login|(?:^|[^a-z])id(?:[^a-z]|$)|auth|ident|帳號|賬號|用戶|信箱/i;
         const submitTextRegex = /\b(?:log\s?in|sign\s?in|submit|continue)\b|登入|登錄|登录|送出|提交|確定|确定/i;
         const rejectTextRegex = /sign\s?up|register|create|forgot|reset|\bwith\b|google|facebook|apple|github|註冊|注册|忘記|忘记/i;
+        const rememberRegex = /remember|keep[\s_-]*(me|logged|signed)|stay[\s_-]*(logged|signed)|persist|auto[\s_-]?login|記住|记住|保持登|自動登|自动登/i;
 
         const isVisible = element => Boolean(element) && element.getClientRects().length > 0;
         const queryAll = (scope, selector) => [...scope.querySelectorAll(selector)];
@@ -796,6 +846,14 @@
                 || null;
         }
 
+        function findRememberBox(searchScope) {
+            return queryAll(searchScope, "input[type='checkbox']:not([disabled])").find(box => rememberRegex.test([
+                box.name, box.id, box.getAttribute('aria-label'),
+                ...[...(box.labels || [])].map(label => label.textContent),
+                box.nextSibling?.textContent, box.nextElementSibling?.textContent
+            ].join(' '))) || null;
+        }
+
         function scoreAccountField(input, passwordRect) {
             let score = 0;
             const meta = [input.id, input.name, input.placeholder, input.getAttribute('aria-label'), input.type].join(' ');
@@ -818,11 +876,12 @@
 
             const searchScope = passwordField.closest('form') || passwordField.getRootNode();
             const submitButton = findSubmitButton(searchScope);
+            const rememberBox = findRememberBox(searchScope);
 
             const highConfidenceField = queryAll(searchScope, "input[autocomplete='username'], input[autocomplete='email']")
                 .find(input => input !== passwordField && isVisible(input));
             if (highConfidenceField) {
-                return { accountField: highConfidenceField, passwordField, submitButton };
+                return { accountField: highConfidenceField, passwordField, submitButton, rememberBox };
             }
 
             const passwordRect = passwordField.getBoundingClientRect();
@@ -835,7 +894,8 @@
             return {
                 accountField: candidates[0]?.input || null,
                 passwordField,
-                submitButton
+                submitButton,
+                rememberBox
             };
         }
 
@@ -847,6 +907,7 @@
      * ==================================================================== */
 
     const HumanInput = (() => {
+        // 設置模擬延遲 0=最小值, 1=最大值
         const typingDelay = {
             beforeType: [120, 320],
             perCharacter: [18, 55],
@@ -917,7 +978,6 @@
             const mouseOptions = {
                 bubbles: true,
                 cancelable: true,
-                view: window,
                 clientX: x,
                 clientY: y,
                 screenX: window.screenX + x,
@@ -949,6 +1009,13 @@
             element.click();
         }
 
+        async function check(box) {
+            if (!box || box.checked) return;
+            // 自訂樣式常把原生 checkbox 藏起來，改點 label
+            await clickElement(box.getClientRects().length ? box : box.labels?.[0] || box);
+            if (!box.checked) box.click();
+        }
+
         async function submit({ submitButton, passwordField }) {
             await Lib.sleep(randomInRange(typingDelay.beforeSubmit));
             if (submitButton) return clickElement(submitButton);
@@ -967,7 +1034,7 @@
             else form?.submit();
         }
 
-        return { typeText, submit };
+        return { typeText, clickElement, check, submit };
     })();
 
     /* ======================================================================
@@ -1029,7 +1096,7 @@
                         await onFillClick();
                         host.remove();
                     } catch (error) {
-                        console.error('[AutoLogin] 自動填寫失敗:', error);
+                        console.error('[Password Manager] 自動填寫失敗:', error);
                     }
                 }
             }));
@@ -1151,11 +1218,11 @@
                         try {
                             attachEditor(frameWindow.monaco, editorHost);
                         } catch (error) {
-                            failLoad('[AutoLogin] Monaco 編輯器初始化失敗，沿用純文字編輯器:', error);
+                            failLoad('[Password Manager] Monaco 編輯器初始化失敗，沿用純文字編輯器:', error);
                         }
-                    }, error => failLoad('[AutoLogin] Monaco 載入失敗，沿用純文字編輯器:', error));
+                    }, error => failLoad('[Password Manager] Monaco 載入失敗，沿用純文字編輯器:', error));
                 } catch (error) {
-                    failLoad('[AutoLogin] Monaco 載入失敗，沿用純文字編輯器:', error);
+                    failLoad('[Password Manager] Monaco 載入失敗，沿用純文字編輯器:', error);
                 }
             }
 
@@ -1165,7 +1232,7 @@
                 const doc = frame.contentDocument;
                 frameWindow = frame.contentWindow;
                 if (!doc?.body || !frameWindow) {
-                    failLoad('[AutoLogin] Monaco iframe 初始化失敗，沿用純文字編輯器');
+                    failLoad('[Password Manager] Monaco iframe 初始化失敗，沿用純文字編輯器');
                     return;
                 }
 
@@ -1180,13 +1247,13 @@
                     attr: { src: `${MonacoCdn}/vs/loader.js` },
                     on: {
                         load: () => startRequire(editorHost),
-                        error: () => failLoad('[AutoLogin] Monaco loader 載入失敗，沿用純文字編輯器')
+                        error: () => failLoad('[Password Manager] Monaco loader 載入失敗，沿用純文字編輯器')
                     }
                 });
                 doc.head.appendChild(loaderScript);
 
                 loadTimer = setTimeout(
-                    () => failLoad('[AutoLogin] Monaco 載入逾時，沿用純文字編輯器'),
+                    () => failLoad('[Password Manager] Monaco 載入逾時，沿用純文字編輯器'),
                     MonacoLoadTimeout
                 );
             }
@@ -1231,26 +1298,46 @@
         let inProgress = false;
         let observer = null;
 
-        function runCustomScript(code, context) {
-            if (!code?.trim()) return;
+        async function waitFor(selector, timeout = 10000) {
+            const end = Date.now() + timeout;
+            while (Date.now() < end) {
+                const element = document.querySelector(selector);
+                if (element?.getClientRects().length) return element;
+                await Lib.sleep(200);
+            }
+            throw new Error(`等不到元素: ${selector}`);
+        }
+
+        // 回傳 false 代表不要自動登入
+        async function runCustomScript(code, context) {
+            if (!code?.trim()) return true;
 
             const AsyncFunction = Object.getPrototypeOf(async function () { }).constructor;
+            const api = Object.freeze({
+                type: HumanInput.typeText,
+                click: HumanInput.clickElement,
+                check: HumanInput.check,
+                sleep: ms => Lib.sleep(ms),
+                waitFor
+            });
+
             try {
                 const runner = new AsyncFunction(
-                    'account', 'password', 'accountField', 'passwordField', 'submitButton', code
+                    'account', 'password', 'accountField', 'passwordField', 'submitButton', 'api', code
                 );
-                // 自訂腳本可能永遠 pending 或拋錯，讓它在背景執行，不阻塞登入流程
-                runner(
+                const result = await runner(
                     context.account,
                     context.password,
                     context.accountField,
                     context.passwordField,
-                    context.submitButton
-                ).catch(error => {
-                    console.error('[AutoLogin] 自訂腳本執行錯誤:', error);
-                });
+                    context.submitButton,
+                    api
+                );
+                return result !== false;
             } catch (error) {
-                console.error('[AutoLogin] 自訂腳本編譯錯誤:', error);
+                console.error('[Password Manager] 自訂腳本執行錯誤:', error);
+                createUI.toast('自訂腳本出錯，已停止自動登入', { error: true });
+                return false;
             }
         }
 
@@ -1259,20 +1346,24 @@
 
             await HumanInput.typeText(fields.accountField, credentials.account);
             await HumanInput.typeText(fields.passwordField, credentials.password);
+            await HumanInput.check(fields.rememberBox);
 
-            if (autoSubmit && account.mode === 'autofill' && account.autoLoginAfterFill) {
-                await HumanInput.submit(fields);
+            if (runScript) {
+                const proceed = await runCustomScript(account.customLoginScript, {
+                    account: credentials.account,
+                    password: credentials.password,
+                    accountField: fields.accountField,
+                    passwordField: fields.passwordField,
+                    submitButton: fields.submitButton
+                });
+                if (!proceed) return;
             }
 
-            if (!runScript) return;
-
-            runCustomScript(account.customLoginScript, {
-                account: credentials.account,
-                password: credentials.password,
-                accountField: fields.accountField,
-                passwordField: fields.passwordField,
-                submitButton: fields.submitButton
-            });
+            if (autoSubmit && account.mode === 'autofill' && account.autoLoginAfterFill) {
+                // 腳本可能讓頁面重繪，按鈕失效時重新查找
+                const stale = fields.submitButton && !fields.submitButton.isConnected;
+                await HumanInput.submit(stale ? LoginFields.find() || fields : fields);
+            }
         }
 
         function resolveFields(fields) {
@@ -1317,7 +1408,7 @@
                         credentials = await Account.unlock(account);
                     } catch (error) {
                         if (!account.encryptedMode) throw error;
-                        console.warn('[AutoLogin] 保存金鑰失效，改為手動輸入金鑰');
+                        console.warn('[Password Manager] 保存金鑰失效，改為手動輸入金鑰');
                         hint = '保存金鑰已失效，請重新輸入金鑰';
                     }
                 }
@@ -1330,11 +1421,11 @@
                 LoginPrompt.showDecrypt(
                     account,
                     decrypted => presentCredentials(account, fields, decrypted, options)
-                        .catch(error => console.error('[AutoLogin] 使用解密後的帳密登入失敗:', error)),
+                        .catch(error => console.error('[Password Manager] 使用解密後的帳密登入失敗:', error)),
                     hint
                 );
             } catch (error) {
-                console.error('[AutoLogin] 登入嘗試失敗:', error);
+                console.error('[Password Manager] 登入嘗試失敗:', error);
             } finally {
                 inProgress = false;
             }
@@ -1400,17 +1491,21 @@
                 let keyWrap = null;
                 let editor = null;
                 let showEditor = null;
+                const closing = new AbortController();
 
                 const frame = createUI.frame({ title: '🔐 帳號管理面板', onClose: close });
                 host = frame.host;
 
                 // 關閉即銷毀：移除所有元素並清掉記憶體中的明文與金鑰
                 function close() {
+                    closing.abort();
                     editor?.dispose();
                     Object.assign(current, { account: '', password: '', key: null });
                     host.remove();
                     active = false;
                 }
+
+                const pathOf = url => url.replace(/^[^/]+\/\/[^/]+/, '') || '/';
 
                 async function persistAccount() {
                     const account = accountInput.value.trim();
@@ -1421,14 +1516,21 @@
                     }
 
                     const passphrase = keyInput?.value || '';
-                    if (current.encryptedMode && !passphrase && !current.key) {
+                    const stored = Account.getStored();
+                    // 範圍改變後，舊金鑰的衍生結果對不上，必須重新輸入
+                    const scopeChanged = stored && (stored.scope ?? Lib.$domain) !== current.scope;
+                    if (current.encryptedMode && !passphrase && (!current.key || scopeChanged)) {
                         createUI.toast('已啟用自訂加密，請輸入金鑰', { error: true });
                         return;
                     }
 
+                    const savedPath = pathOf(current.url);
+                    const path = current.anyPath ? '/' : savedPath !== '/' ? savedPath : location.pathname;
+
                     try {
                         await Account.write({
-                            url: current.url,
+                            url: Account.buildUrl(current.scope, path),
+                            scope: current.scope,
                             encryptedMode: current.encryptedMode,
                             saveKey: current.encryptedMode && current.saveKey,
                             salt: current.salt,
@@ -1438,7 +1540,7 @@
                             customLoginScript: current.customLoginScript
                         }, account, password, passphrase);
                     } catch (error) {
-                        console.error('[AutoLogin] 保存帳號失敗:', error);
+                        console.error('[Password Manager] 保存帳號失敗:', error);
                         createUI.toast(`保存失敗：${error.message}`, { error: true });
                         return;
                     }
@@ -1492,7 +1594,31 @@
                 function renderHome(container) {
                     container.appendChild(Lib.createElement('div', {
                         class: `${Namespace}-hint`,
-                        text: `目前網址：${location.hostname}${location.pathname}`
+                        text: `目前網域：${Lib.$domain}${location.pathname}`
+                    }));
+
+                    current.scope ??= Lib.$domain;
+                    current.anyPath ??= pathOf(current.url) === '/';
+
+                    const scopes = Account.scopeOptions();
+                    if (scopes.length > 1) {
+                        container.appendChild(createUI.field({
+                            label: '網域格式',
+                            control: createUI.radioGroup({
+                                name: `${Namespace}-scope`,
+                                options: scopes.map(scope => [scope, scope]),
+                                value: current.scope,
+                                onChange: value => current.scope = value
+                            })
+                        }));
+                    }
+                    container.appendChild(createUI.row({
+                        label: '全站適用',
+                        desc: '忽略子路徑',
+                        control: createUI.switch({
+                            checked: current.anyPath,
+                            onChange: value => current.anyPath = value
+                        })
                     }));
 
                     const accountField = createUI.textInput({
@@ -1655,9 +1781,9 @@
 
                 /* ---------------- 自訂腳本 ---------------- */
                 function renderAdvanced(container) {
-                    container.appendChild(Lib.createElement('div', {
+                    container.appendChild(Lib.createElement('pre', {
                         class: `${Namespace}-hint`,
-                        text: '腳本會在自動填入（含自動點擊登入）之後執行，用來處理額外的機器人驗證或登入提問\n內容以 async function 執行'
+                        text: '腳本會在自動填入之後，自動點擊登入之前執行，用來進行中途的其他操作，運行完成後才會執行登入\n內容以 async function 執行，可用 api.[type|click|check|sleep|waitFor] 主動 return false 可取消自動登入'
                     }));
 
                     const editorMount = Lib.createElement('div', { class: `${Namespace}-script-editor` });
@@ -1738,7 +1864,7 @@
                 const tabs = createUI.tabs([
                     { label: '主頁', render: renderHome },
                     { label: '功能設置', render: renderSettings },
-                    { label: '自訂腳本', render: renderAdvanced, onShow: () => showEditor?.() },
+                    { label: '自訂腳本', className: `${Namespace}-script-tab`, render: renderAdvanced, onShow: () => showEditor?.() },
                     { label: '菜單設置', render: renderMenu }
                 ]);
 
@@ -1752,7 +1878,7 @@
 
                 const { x, y, w, h } = styleConfig.panel;
                 panelElement.style.setProperty(`--${Namespace}-panel-w`, `${w}px`);
-                if (h) panelElement.style.maxHeight = `${h}px`;
+                if (h) panelElement.style.height = `${h}px`;
                 if (x !== null) {
                     panelElement.style.left = `${Math.min(Math.max(x, 0), window.innerWidth - 60)}px`;
                     panelElement.style.transform = 'none';
@@ -1763,9 +1889,21 @@
 
                 frame.shadow.appendChild(panelElement);
 
+                // 讓面板底部維持在視窗內
+                const fit = () => {
+                    panelElement.style.maxHeight = `${window.innerHeight - 16}px`;
+                    const rect = panelElement.getBoundingClientRect();
+                    const top = Math.max(8, Math.min(rect.top, window.innerHeight - rect.height - 8));
+                    if (top !== rect.top) panelElement.style.top = `${top}px`;
+                    panelElement.style.maxHeight = `${window.innerHeight - top - 8}px`;
+                };
+                fit();
+                window.addEventListener('resize', fit, { signal: closing.signal });
+
                 createUI.makeDraggable(panelElement, frame.handle, ({ left, top }) => {
                     Object.assign(styleConfig.panel, { x: left, y: top });
                     Appearance.savePanel(styleConfig.panel);
+                    fit();
                 });
 
                 let resizeStart = null;
@@ -1778,7 +1916,7 @@
                 resizeHandle.on('pointermove', event => {
                     if (!resizeStart) return;
                     panelElement.style.setProperty(`--${Namespace}-panel-w`, `${Math.max(360, event.clientX - resizeStart.x)}px`);
-                    panelElement.style.maxHeight = `${Math.max(220, event.clientY - resizeStart.y)}px`;
+                    panelElement.style.height = `${Math.max(300, event.clientY - resizeStart.y)}px`;
                 });
                 ['pointerup', 'pointercancel'].forEach(type => {
                     resizeHandle.on(type, () => {
@@ -1789,7 +1927,7 @@
                     });
                 });
             } catch (error) {
-                console.error('[AutoLogin] 建立帳號管理面板失敗:', error);
+                console.error('[Password Manager] 建立帳號管理面板失敗:', error);
                 host?.remove();
                 active = false;
             }
@@ -1803,7 +1941,7 @@
      * ==================================================================== */
 
     async function bootstrap() {
-        await Store.init();
+        await Store.init(Account.scopeOptions());
 
         Lib.regMenu({
             '🔐 開啟帳號管理面板': () => AccountPanel.open()
@@ -1812,6 +1950,6 @@
         LoginFlow.restart();
     }
 
-    bootstrap().catch(error => console.error('[AutoLogin] 啟動失敗:', error));
+    bootstrap().catch(error => console.error('[Password Manager] 啟動失敗:', error));
 
 })();
