@@ -846,13 +846,13 @@ class Main {
                 $folder = $shellApp.BrowseForFolder(0, "選擇設置路徑", 0, 0)
 
                 if ($null -ne $folder) {
-                    $folderPath = $folder.Self.Path
+                    $cachePath = Join-Path $folder.Self.Path "GoogleCache"
 
                     $this.RegistItem(@(
-                            "HKLM:\SOFTWARE\Policies\Google\Chrome", "DiskCacheDir", "String", "$($folderPath)GoogleCache"
+                            "HKLM:\SOFTWARE\Policies\Google\Chrome", "DiskCacheDir", "String", $cachePath
                         ), $false)
 
-                    Print "修改成功！緩存目錄已設置為： $($folderPath)GoogleCache" Green
+                    Print "修改成功！緩存目錄已設置為： $($cachePath)" Green
                 }
                 else {
                     Print "未選擇任何路徑，修改取消。" Red
@@ -863,7 +863,8 @@ class Main {
             (index) {
                 # Google 一鍵優化設置
                 # 原則說明文件
-                # https://admx.help/?Category=Chrome&Language=zh-tw
+                # https://admx.help/?Category=Chrome&Language=zh-tw\
+                # 綜合文檔: https://gpedit.tplant.com.au/zh-hant/
                 $this.RegistItem(@(
                         # 緩存大小
                         @("HKLM:\SOFTWARE\Policies\Google\Chrome", "DiskCacheSize", "String", "6442450944"),
@@ -959,13 +960,13 @@ class Main {
                 $folder = $shellApp.BrowseForFolder(0, "選擇設置路徑", 0, 0)
 
                 if ($null -ne $folder) {
-                    $folderPath = $folder.Self.Path
+                    $cachePath = Join-Path $folder.Self.Path "EdgeCache"
 
                     $this.RegistItem(@(
-                            "HKLM:\SOFTWARE\Policies\Microsoft\Edge", "DiskCacheDir", "String", "$($folderPath)EdgeCache"
+                            "HKLM:\SOFTWARE\Policies\Microsoft\Edge", "DiskCacheDir", "String", $cachePath
                         ), $false)
 
-                    Print "修改成功！緩存目錄已設置為： $($folderPath)EdgeCache" Green
+                    Print "修改成功！緩存目錄已設置為： $($cachePath)" Green
                 }
                 else {
                     Print "未選擇任何路徑，修改取消。" Red
