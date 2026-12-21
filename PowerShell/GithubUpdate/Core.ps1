@@ -939,22 +939,24 @@ $Download = @{
         $left = '(?:^|[-_ .])'
         $right = '(?:$|[-_ .])'
 
-        $notWindowsExecutable = "(?i)$left(linux|ubuntu|dos|mac|ios|uos|macos|apple|android|ohos)$right"
-        $notExecutable = "(?i)$left(sha256|checksum|checksums|hash|source|src|debug|symbols|pdb|test|tests|json)$right|\.sh$"
+        $notWindowsExecutable = "(?i)$left(linux|ubuntu|dos|mac|ios|uos|macos|apple|android|ohos|darwin)$right"
+        $notExecutable = "(?i)$left(sha256|checksum|checksums|hash|source|src|debug|symbols|pdb|test|tests|json)$right|\.(sh|sig)$"
         $notX64Architecture = "(?i)$left(win32|wow32|arm(?:64)?|aarch64|i[3-6]86|x86(?![-_]?64)|32[-_ ]?bit|mips(?:64)?|ppc(?:64)?|powerpc|sparc|riscv(?:64)?|s390x?)$right"
 
         # 如果有指定排除檔案名特徵
         $excludeRegex = $null
         if ($ctx.exclude_patterns) {
-            $excludeRegex = "(?i)" + (($ctx.exclude_patterns -split ',' | ForEach-Object {
-                        [regex]::Escape($_.Trim())
-                    }) -join '|')
+            $excludeRegex = "(?i)" + (($ctx.exclude_patterns -split ',' |
+                    ForEach-Object { $_.Trim() } |
+                    Where-Object { $_ } |
+                    ForEach-Object { [regex]::Escape($_) }) -join '|')
         }
 
         # 如果有指定下載特定檔案名稱，用包含匹配（忽略大小寫）
         if ($ctx.asset_name) {
             $matched = $assets | Where-Object {
-                $_.name.Contains($ctx.asset_name) -and
+                # ! 根據需求可能要改成支援正則, 或是讓這層跟自動篩選一起做
+                $_.name.IndexOf($ctx.asset_name, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
                 -not ($excludeRegex -and $_.name -match $excludeRegex) -and
                 $_.name -notmatch $notExecutable -and
                 $_.name -notmatch $notWindowsExecutable -and
