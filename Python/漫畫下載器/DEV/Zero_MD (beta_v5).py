@@ -138,26 +138,33 @@ class DownloadTask:
                     pass
                 return ""
 
-            tasks = []
-            for mantissa in length_range:
-                padded = page.zfill(mantissa)
-                for ext in extension:
-                    tasks.append(asyncio.create_task(check(f"{url}/{padded}.{ext}", mantissa, ext)))
+            candidates = {page.zfill(m): m for m in length_range}
+
+            tasks = [
+                asyncio.create_task(check(f"{url}/{padded}.{ext}", mantissa, ext))
+                for padded, mantissa in candidates.items()
+                for ext in extension
+            ]
 
             # 回傳最快成功的
-            for coro in asyncio.as_completed(tasks):
-                result = await coro
+            try:
+                for coro in asyncio.as_completed(tasks):
+                    result = await coro
 
-                if result:
-                    url, mantissa, ext = result
+                    if result:
+                        url, mantissa, ext = result
 
-                    # 成功的改變預設的, 尾數 / 擴展名
-                    self.mantissa = mantissa
-                    self.extension = ext
+                        if page.zfill(self.mantissa) != page.zfill(mantissa):
+                            # 目前的 mantissa 拼不出這個檔名, 成功後覆寫 尾數 & 擴展名
+                            self.mantissa = mantissa
+                            self.extension = ext
 
-                    return url
-
-            return ""
+                        return url
+                return ""
+            finally:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     # 下載任務
     def _task_download(self, folder_name: str, save_path: str, url: str) -> int:
@@ -207,11 +214,15 @@ class DownloadTask:
             if status != 200:
                 trial_url = asyncio.run(self._task_trial_error(str(index), url.rsplit("/", 1)[0]))
 
-                if trial_url:
-                    self._task_download(folder_name, img_save_path, trial_url)
-                else:
-                    # ! 因為是模糊請求, 當試錯都失敗直接跳出迴圈 (根據試錯的邏輯, 可能會缺頁面)
+                # ! 因為是模糊請求, 當試錯都失敗直接跳出迴圈 (根據試錯的邏輯, 可能會缺頁面)
+                if not trial_url:
                     break
+
+                # 用試錯後的實際檔名重組路徑
+                filename = trial_url.rsplit("/", 1)[1]
+                img_save_path = f"{folder_name}{link_symbol}{filename}"
+
+                self._task_download(folder_name, img_save_path, trial_url)
 
             page_count += 1
 
