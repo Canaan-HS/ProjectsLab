@@ -637,17 +637,24 @@ public static class GauIdmProgressWindow {
 
         # --- 監控參數 ---
         $idmShutdownGraceMs = 10000   # idman.exe 只是啟動器；啟動後前 10 秒不判定進程消失
-        $confirmMs = 3000    # 進程消失後，等待檔案落地的時間
-        $sizeStableMs = 2000 # 檔案達到最終大小後需穩定維持，避免小檔案尚未落地就誤判完成
+        $confirmMs = 3000    # 進程消失後，等待檔案落地的時間（僅用於失敗判定）
+        $completeSettleMs = 1000 # 下載完成訊號出現後，短暫等待收尾（避免硬控長時間）
         $downloadTimeout = [TimeSpan]::FromMinutes(30)
 
         $timer = [System.Diagnostics.Stopwatch]::StartNew()
         $progressWindow = [IntPtr]::Zero
         $goneAtMs = $null
         $sizeReachedAtMs = $null
-        $windowGoneAtMs = $null
+        $sawProgress = $false
+        $sawComplete = $false
         $highestPercent = 0.0
         $failure = $null
+
+        # 記錄初始檔案狀態：避免同名舊檔（同大小）被誤判為本次下載完成
+        $initialInfo = [System.IO.FileInfo]::new($filePath)
+        $initialExists = $initialInfo.Exists
+        $initialSize = if ($initialExists) { $initialInfo.Length } else { -1 }
+        $initialWrite = if ($initialExists) { $initialInfo.LastWriteTimeUtc.Ticks } else { 0 }
 
         # --- 主迴圈 ---
         & $Download._Print 'IDM 下載中 ...'
@@ -664,6 +671,9 @@ public static class GauIdmProgressWindow {
             }
             $popup = if ($progressWindow -ne [IntPtr]::Zero) { & $Idm._Parse ([GauIdmProgressWindow]::Read($progressWindow)) } else { @(-1, 0, 0) }
 
+            if ($popup[0] -ge 0 -or $popup[1] -gt 0) { $sawProgress = $true }
+            if ($popup[0] -ge 100) { $sawComplete = $true }
+
             # IDM 進程已消失（IDM 原本就在執行時不看進程）
             # 彈窗還在代表 IDM 一定活著，省略 Get-Process 以降低 CPU 開銷。
             $noWindow = $progressWindow -eq [IntPtr]::Zero
@@ -672,10 +682,11 @@ public static class GauIdmProgressWindow {
             -not (Get-Process IDMan -ErrorAction SilentlyContinue)
 
             # --- 完成判定 ---
-            # 已知大小：檔案大小需穩定維持一段時間才當作完成。
-            # 未知大小：仍舊以進程結束且檔案存在為準。
+            # 已知大小：檔案達到目標大小後需短暫穩定，避免 IDM 收尾時過早判定。
+            # 未知大小：仍以進程結束且檔案存在為準。
             $info = [System.IO.FileInfo]::new($filePath)
             $fileSize = if ($info.Exists) { $info.Length } else { -1 }
+            $fileChanged = $info.Exists -and ((-not $initialExists) -or $info.Length -ne $initialSize -or $info.LastWriteTimeUtc.Ticks -ne $initialWrite)
             $sizeReady = if ($githubSize -gt 0) { $fileSize -ge $githubSize } else { $processGone -and $fileSize -gt 0 }
 
             if ($sizeReady) {
@@ -684,22 +695,13 @@ public static class GauIdmProgressWindow {
             else {
                 $sizeReachedAtMs = $null
             }
-            $sizeStable = $null -ne $sizeReachedAtMs -and ($nowMs - $sizeReachedAtMs) -ge $sizeStableMs
+            $sizeStable = $null -ne $sizeReachedAtMs -and ($nowMs - $sizeReachedAtMs) -ge $completeSettleMs
 
-            # IDM 已停止主動下載：由我們啟動時看進程，否則退而看進度窗格是否消失。
-            # 小檔案的進度窗格可能早於 250ms 輪詢就消失，因此以「大小穩定 + 無窗格」為準。
-            $downloadIdle = $processGone -or $noWindow
-            if ($downloadIdle) {
-                if ($null -eq $windowGoneAtMs) { $windowGoneAtMs = $nowMs }
-            }
-            else {
-                $windowGoneAtMs = $null
-            }
-            $idleStable = $null -ne $windowGoneAtMs -and ($nowMs - $windowGoneAtMs) -ge $confirmMs
-
-            # 進度仍在跑就不算完成；小檔案常見大小先到位、IDM 還在收尾的情況。
-            $popupDone = $popup[0] -ge 100
-            $isComplete = $sizeStable -and ($idleStable -or $popupDone)
+            # 完成訊號：看到 100%、或進程已結束、或曾看到進度但視窗已消失（小檔案常閃過）。
+            # 另要求有本次下載證據，避免同名舊檔在 IDM 剛啟動時就被誤判完成。
+            $hasDownloadEvidence = $sawProgress -or $fileChanged -or $processGone
+            $progressFinished = $sawComplete -or $processGone -or ($sawProgress -and $noWindow)
+            $isComplete = $hasDownloadEvidence -and $sizeReady -and $sizeStable -and $progressFinished
 
             if ($isComplete) {
                 & $Download._Progress 'IDM 下載中' ([Math]::Max($githubSize, $fileSize)) $githubSize 0 100
