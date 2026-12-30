@@ -1,11 +1,16 @@
+mod performance;
+
+use performance::{load_config, PerformanceConfig};
+use std::path::PathBuf;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
 const INJECT_SCRIPT: &str = include_str!("inject.js");
+const PERF_SCRIPT: &str = include_str!("perf.js");
 
-fn resolve_data_dir() -> std::path::PathBuf {
+fn resolve_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RKS_DATA_DIR") {
-        let path = std::path::PathBuf::from(dir);
+        let path = PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&path);
         return path;
     }
@@ -20,8 +25,30 @@ fn resolve_data_dir() -> std::path::PathBuf {
     path
 }
 
-fn initialization_script() -> String {
-    INJECT_SCRIPT.to_string()
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    if std::fs::create_dir_all(to).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(from) else { return; };
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+}
+
+fn initialization_script(config: &PerformanceConfig) -> String {
+    let json = serde_json::to_string(config).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "window.__RKS_PERF_CONFIG__ = {};\n{}\n{}",
+        json,
+        PERF_SCRIPT,
+        INJECT_SCRIPT
+    )
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -30,16 +57,45 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let data_dir = resolve_data_dir();
+            let config = load_config(&data_dir);
+            let webview_dir = config.webview_data_dir(&data_dir);
+            std::fs::create_dir_all(&webview_dir)
+                .expect("failed to create webview data directory");
+
+            // Non-default browser args require their own WebView2 profile.
+            // Copy (never move) the existing EBWebView so the main data dir
+            // keeps its logged-in state intact.
+            if webview_dir != data_dir {
+                let legacy_profile = data_dir.join("EBWebView");
+                let new_profile = webview_dir.join("EBWebView");
+                if !new_profile.exists() && legacy_profile.exists() {
+                    copy_dir(&legacy_profile, &new_profile);
+                }
+            }
+
             let url = "https://kartweb.app/play/".parse().expect("invalid kartweb url");
 
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+            let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("KartSim")
                 .inner_size(1280.0, 800.0)
+                .maximized(true)
                 .resizable(true)
                 .devtools(cfg!(debug_assertions))
-                .data_directory(data_dir)
-                .initialization_script(initialization_script())
-                .build()?;
+                .data_directory(webview_dir)
+                .initialization_script(initialization_script(&config));
+
+            // Calling additional_browser_args replaces wry's defaults; performance.rs
+            // always puts --disable-features=... back. Debug builds also open a
+            // local CDP port for automated runtime measurement.
+            #[cfg(windows)]
+            {
+                let args = config.browser_args();
+                #[cfg(debug_assertions)]
+                let args = format!("{} --remote-debugging-port=9222", args);
+                builder = builder.additional_browser_args(&args);
+            }
+
+            let window = builder.build()?;
             let _ = window.set_focus();
 
             let focus_window = window.clone();
@@ -54,18 +110,26 @@ pub fn run() {
             });
 
             let toggle = |app: &tauri::AppHandle, _s: &Shortcut, e: ShortcutEvent| {
-                if e.state != ShortcutState::Pressed {
-                    return;
-                }
+                if e.state != ShortcutState::Pressed { return; }
                 if let Some(w) = app.get_webview_window("main") {
-                    if !w.is_focused().unwrap_or(false) {
-                        return;
-                    }
+                    if !w.is_focused().unwrap_or(false) { return; }
                     let fs = w.is_fullscreen().unwrap_or(false);
                     let _ = w.set_fullscreen(!fs);
                 }
             };
             let _ = app.global_shortcut().on_shortcut("F11", toggle);
+
+            let reload_perf_dir = data_dir.clone();
+            let reload_perf = move |app: &tauri::AppHandle, _s: &Shortcut, e: ShortcutEvent| {
+                if e.state != ShortcutState::Pressed { return; }
+                if let Some(w) = app.get_webview_window("main") {
+                    if !w.is_focused().unwrap_or(false) { return; }
+                    let cfg = load_config(&reload_perf_dir);
+                    let json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into());
+                    let _ = w.eval(format!("window.__RKS_PERF__ && window.__RKS_PERF__.applyConfig({});", json));
+                }
+            };
+            let _ = app.global_shortcut().on_shortcut("F6", reload_perf);
 
             Ok(())
         })
