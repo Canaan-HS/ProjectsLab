@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "RustKartSim",
+  "productName": "KartSim",
   "version": "0.1.0",
-  "identifier": "com.rustkartsim.app",
+  "identifier": "com.kartsim.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:5173",

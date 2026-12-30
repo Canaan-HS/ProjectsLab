@@ -17,7 +17,7 @@ pub fn run() {
             let url = "https://kartweb.app/play/".parse().expect("invalid kartweb url");
 
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("RustKartSim")
+                .title("KartSim")
                 .inner_size(1280.0, 800.0)
                 .resizable(true)
                 .devtools(false)
