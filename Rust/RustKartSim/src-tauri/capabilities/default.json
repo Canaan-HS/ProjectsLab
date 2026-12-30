@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capability (no Tauri API exposed to the remote page)",
+  "windows": ["main"],
+  "permissions": []
+}
