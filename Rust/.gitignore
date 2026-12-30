@@ -1,0 +1,8 @@
+*.ps1
+dist
+**/src-tauri/target/
+**/src-tauri/gen/
+
+!tsconfig.json
+!tauri.conf.json
+!**/capabilities/default.json

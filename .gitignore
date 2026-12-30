@@ -1,23 +1,22 @@
-__pycache__
-node_modules
 Temporary
 timestamp
 test
+*default
+logs
+data/
+node_modules/
 
 *.txt
 *.ini
 *.cmd
 *.csv
 *.json
-*.pt
+*.yaml
+*.bat
 *.exe
-*.pyc
-*.spec
-*.class
+*.log
+*.local
 
-*VENV*
-*default
-pnpm-lock.yaml
-
-!DB.json
-!requirements.txt
+!package.json
+!package-lock.json
+!pnpm-lock.yaml
