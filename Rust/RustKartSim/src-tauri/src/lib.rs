@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod pipeline;
 mod performance;
 
 use performance::{load_config, PerformanceConfig};
@@ -96,6 +98,15 @@ pub fn run() {
             }
 
             let window = builder.build()?;
+            #[cfg(windows)]
+            {
+                let _ = window.with_webview(|platform| unsafe {
+                    let controller = platform.controller();
+                    if let Ok(webview) = controller.CoreWebView2() {
+                        pipeline::install(&webview, &platform.environment());
+                    }
+                });
+            }
             let _ = window.set_focus();
 
             let focus_window = window.clone();
