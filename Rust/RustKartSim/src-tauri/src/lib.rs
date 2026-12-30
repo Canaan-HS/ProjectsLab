@@ -1,3 +1,4 @@
+mod menu;
 #[cfg(windows)]
 mod pipeline;
 mod performance;
@@ -43,13 +44,19 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-fn initialization_script(config: &PerformanceConfig) -> String {
+fn initialization_script(config: &PerformanceConfig, data_dir: &std::path::Path) -> String {
     let json = serde_json::to_string(config).unwrap_or_else(|_| "{}".to_string());
+    let perf_script = if menu::is_dev() {
+        menu::load_perf_hot(data_dir)
+    } else {
+        PERF_SCRIPT.to_string()
+    };
     format!(
-        "window.__RKS_PERF_CONFIG__ = {};\n{}\n{}",
+        "window.__RKS_PERF_CONFIG__ = {};\n{}\n{}\n{}",
         json,
-        PERF_SCRIPT,
-        INJECT_SCRIPT
+        perf_script,
+        INJECT_SCRIPT,
+        menu::injection_script(data_dir)
     )
 }
 
@@ -59,6 +66,8 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let data_dir = resolve_data_dir();
+            menu::ensure_assets(&data_dir);
+
             let config = load_config(&data_dir);
             let webview_dir = config.webview_data_dir(&data_dir);
             std::fs::create_dir_all(&webview_dir)
@@ -84,7 +93,7 @@ pub fn run() {
                 .resizable(true)
                 .devtools(cfg!(debug_assertions))
                 .data_directory(webview_dir)
-                .initialization_script(initialization_script(&config));
+                .initialization_script(initialization_script(&config, &data_dir));
 
             // Calling additional_browser_args replaces wry's defaults; performance.rs
             // always puts --disable-features=... back. Debug builds also open a
@@ -141,6 +150,36 @@ pub fn run() {
                 }
             };
             let _ = app.global_shortcut().on_shortcut("F6", reload_perf);
+
+            if menu::is_dev() {
+                let reload_dir = data_dir.clone();
+                let reload_menu = move |app: &tauri::AppHandle, _s: &Shortcut, e: ShortcutEvent| {
+                    if e.state != ShortcutState::Pressed { return; }
+                    if let Some(w) = app.get_webview_window("main") {
+                        if !w.is_focused().unwrap_or(false) { return; }
+                        let (css, js) = menu::load_assets(&reload_dir);
+                        let css_json = serde_json::to_string(&css).unwrap_or_else(|_| "\"\"".into());
+                        let perf_js = menu::load_perf_hot(&reload_dir);
+                        let _ = w.eval(format!(
+                            "window.__RKS_MENU_CSS__ = {};\n{}\n{}",
+                            css_json, js, perf_js
+                        ));
+                    }
+                };
+                let _ = app.global_shortcut().on_shortcut("F4", reload_menu);
+            }
+
+            #[cfg(debug_assertions)]
+            {
+                let open_devtools = |app: &tauri::AppHandle, _s: &Shortcut, e: ShortcutEvent| {
+                    if e.state != ShortcutState::Pressed { return; }
+                    if let Some(w) = app.get_webview_window("main") {
+                        if !w.is_focused().unwrap_or(false) { return; }
+                        let _ = w.open_devtools();
+                    }
+                };
+                let _ = app.global_shortcut().on_shortcut("F12", open_devtools);
+            }
 
             Ok(())
         })
