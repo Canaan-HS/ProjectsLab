@@ -8,8 +8,8 @@ use serde_json::to_string as json_string;
 use std::path::Path;
 
 const DEFAULT_CSS: &str = include_str!("menu/menu.css");
-const DEFAULT_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/rks_min/menu.js"));
-const DEFAULT_PERF_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/rks_min/perf.js"));
+const DEFAULT_JS: &str = include_str!("menu/menu.js");
+const DEFAULT_PERF_JS: &str = include_str!("perf.js");
 
 pub fn is_dev() -> bool {
     cfg!(debug_assertions) || std::env::var("RKS_DEV_MENU").as_deref() == Ok("1")

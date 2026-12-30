@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
-const INJECT_SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/rks_min/inject.js"));
-const PERF_SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/rks_min/perf.js"));
+const INJECT_SCRIPT: &str = include_str!("inject.js");
+const PERF_SCRIPT: &str = include_str!("perf.js");
 
 fn resolve_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RKS_DATA_DIR") {
