@@ -398,6 +398,108 @@ async function main() {
     const m = map || table();
     return m.get(s) ?? s;
   };
+
+  // Minimal runtime hooks for this project's real output layers (zh-CN only).
+  // tr()/resourceText() are handled by SW chunk patching (module scope).
+  // These hooks catch direct DOM/canvas string outputs that bypass tr().
+  const LANG_KEY = 'kartsim.language';
+  function zhOn() {
+    try {
+      const v = localStorage.getItem(LANG_KEY);
+      return v == null ? true : v === 'zh-CN';
+    } catch { return true; }
+  }
+  const tw = globalThis.__RKS_TO_TW__;
+  function editable(node) {
+    try {
+      const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+      if (!el) return false;
+      if (el.isContentEditable) return true;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA';
+    } catch { return true; }
+  }
+  function skipTag(node) {
+    try {
+      const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+      const tag = el && el.tagName;
+      return tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT';
+    } catch { return true; }
+  }
+
+  // Canvas text (paint + measure share the same transform so width/truncation match).
+  try {
+    const Ctx = globalThis.CanvasRenderingContext2D && globalThis.CanvasRenderingContext2D.prototype;
+    if (Ctx) {
+      for (const name of ['fillText', 'strokeText']) {
+        const orig = Ctx[name];
+        if (typeof orig === 'function') {
+          Ctx[name] = function(text, x, y, maxWidth) {
+            const t = (typeof text === 'string' && zhOn()) ? tw(text) : String(text);
+            return orig.call(this, t, x, y, maxWidth);
+          };
+        }
+      }
+      const mt = Ctx.measureText;
+      if (typeof mt === 'function') {
+        Ctx.measureText = function(text) {
+          const t = (typeof text === 'string' && zhOn()) ? tw(text) : String(text);
+          return mt.call(this, t);
+        };
+      }
+    }
+  } catch {}
+
+  // DOM text outputs used by this project.
+  function wrapSetter(proto, prop, allowTagCheck) {
+    try {
+      if (!proto) return;
+      const d = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!d || !d.set || !d.get) return;
+      Object.defineProperty(proto, prop, {
+        configurable: true, enumerable: d.enumerable,
+        get() { return d.get.call(this); },
+        set(v) {
+          if (typeof v === 'string' && zhOn() &&
+              (!allowTagCheck || (!editable(this) && !skipTag(this)))) v = tw(v);
+          return d.set.call(this, v);
+        },
+      });
+    } catch {}
+  }
+  try {
+    wrapSetter(Node.prototype, 'textContent', true);
+    wrapSetter(CharacterData.prototype, 'data', true);
+    wrapSetter(CharacterData.prototype, 'nodeValue', true);
+    // Reflected IDL property setters bypass Element.prototype.setAttribute in Blink.
+    // Used by the project: element.title = label (taskbar.ts), input.placeholder = ... ,
+    // document.title = tr(...).
+    wrapSetter(typeof HTMLElement !== 'undefined' ? HTMLElement.prototype : null, 'title', false);
+    wrapSetter(typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null, 'placeholder', false);
+    const ctn = Document.prototype.createTextNode;
+    if (typeof ctn === 'function') {
+      Document.prototype.createTextNode = function(data) {
+        if (typeof data === 'string' && zhOn()) data = tw(data);
+        return ctn.call(this, data);
+      };
+    }
+    if (typeof Document !== 'undefined' && Document.prototype) {
+      wrapSetter(Document.prototype, 'title', false);
+    }
+    const ATTRS = { title: 1, 'aria-label': 1, placeholder: 1, alt: 1 };
+    const sa = Element.prototype.setAttribute;
+    if (typeof sa === 'function') {
+      Element.prototype.setAttribute = function(name, value) {
+        if (typeof name === 'string' && ATTRS[name] && typeof value === 'string' && zhOn()) {
+          const tag = this.tagName;
+          if (!((tag === 'INPUT' || tag === 'TEXTAREA') && name !== 'placeholder')) {
+            value = tw(value);
+          }
+        }
+        return sa.call(this, name, value);
+      };
+    }
+  } catch {}
 })();
 `;
 

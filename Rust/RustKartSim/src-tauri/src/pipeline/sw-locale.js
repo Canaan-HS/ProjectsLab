@@ -182,6 +182,18 @@
         return replaceOnce(m[0], '`zh-CN`?' + m.groups.e + ':', '`zh-CN`?' + T(m.groups.e) + ':');
       },
     },
+    {
+      name: 'noticer zh-CN early return',
+      // Original noticer.ts: if (gameLocale() === 'zh-CN' || notice.kind === 'notice') return notice;
+      // Drop only the zh-CN guard so rewardBox/giftBox/quest run their tr() templates (SW-patched with T()).
+      // kind === 'notice' (server announcements) still returns early and is caught by canvas/DOM text hooks.
+      needles: ['===`zh-CN`||', '.kind===`notice`)return '],
+      re: /function (?<fn>[\w$]+)\((?<n>[\w$]+)\)\{if\((?<loc>[\w$]+\(\))===`zh-CN`\|\|\k<n>\.kind===`notice`\)return \k<n>;/g,
+      expect: 1,
+      edit(m) {
+        return 'function ' + m.groups.fn + '(' + m.groups.n + '){if(' + m.groups.n + '.kind===`notice`)return ' + m.groups.n + ';';
+      },
+    },
   ];
 
   function applyRule(text, rule) {
