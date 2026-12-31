@@ -10,6 +10,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, S
 
 const INJECT_SCRIPT: &str = include_str!("inject.js");
 const PERF_SCRIPT: &str = include_str!("perf.js");
+const ZH_TW_SCRIPT: &str = include_str!("zh_tw.js");
 
 fn resolve_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RKS_DATA_DIR") {
@@ -52,8 +53,9 @@ fn initialization_script(config: &PerformanceConfig, data_dir: &std::path::Path)
         PERF_SCRIPT.to_string()
     };
     format!(
-        "window.__RKS_PERF_CONFIG__ = {};\n{}\n{}\n{}",
+        "window.__RKS_PERF_CONFIG__ = {};\n{}\n{}\n{}\n{}",
         json,
+        ZH_TW_SCRIPT,
         perf_script,
         INJECT_SCRIPT,
         menu::injection_script(data_dir)
