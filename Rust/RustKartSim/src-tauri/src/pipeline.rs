@@ -15,6 +15,7 @@ use windows::{
 
 const SW_URL: &str = "https://kartweb.app/rks-sw.js";
 const SW_JS: &str = include_str!("pipeline/sw.js");
+const SW_LOCALE_JS: &str = include_str!("pipeline/sw-locale.js");
 
 pub unsafe fn install(webview: &ICoreWebView2, env: &ICoreWebView2Environment) {
     let filter = HSTRING::from(SW_URL);
@@ -46,7 +47,8 @@ pub unsafe fn install(webview: &ICoreWebView2, env: &ICoreWebView2Environment) {
         if take_pwstr(uri) != SW_URL {
             return Ok(());
         }
-        let stream = SHCreateMemStream(Some(SW_JS.as_bytes()))
+        let body = format!("{SW_JS}\n;\n{SW_LOCALE_JS}\n");
+        let stream = SHCreateMemStream(Some(body.as_bytes()))
             .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
         let headers = HSTRING::from(
             "Content-Type: text/javascript; charset=utf-8\r\n\
