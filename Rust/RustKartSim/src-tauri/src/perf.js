@@ -26,10 +26,23 @@
     };
   }
 
-  // The game registers its own /sw.js on every load and calls clients.claim(),
-  // which can displace our worker. Always re-assert /rks-sw.js on load and
-  // reload once when it takes over so the patched `formats-*.js` replaces the
-  // loaded module. Only the reload itself is bounded (no permanent skip).
+  // Route the game's own /sw.js registration to /rks-sw.js (which imports
+  // /sw.js internally). Otherwise /sw.js claims clients on every load,
+  // displacing our worker and forcing a reload to recover the patched module.
+  if ('serviceWorker' in navigator) {
+    const origRegister = navigator.serviceWorker.register.bind(navigator.serviceWorker);
+    navigator.serviceWorker.register = function (scriptURL, options) {
+      let path = '';
+      try {
+        const url = typeof scriptURL === 'string' ? scriptURL : scriptURL && scriptURL.href;
+        if (url) path = new URL(url, location.href).pathname;
+      } catch (_) {}
+      return origRegister(path === '/sw.js' ? '/rks-sw.js' : scriptURL, options);
+    };
+  }
+
+  // Re-assert /rks-sw.js if something else becomes controller, and reload once
+  // when it takes over so the patched `formats-*.js` replaces the loaded module.
   const reloadKey = 'rks-pipeline-reloads';
   const isOurs = () => !!(navigator.serviceWorker.controller
     && navigator.serviceWorker.controller.scriptURL.endsWith('/rks-sw.js'));
