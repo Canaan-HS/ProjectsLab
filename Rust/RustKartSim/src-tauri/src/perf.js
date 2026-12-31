@@ -41,37 +41,34 @@
     };
   }
 
-  // Re-assert /rks-sw.js if something else becomes controller, and reload once
-  // when it takes over so the patched `formats-*.js` replaces the loaded module.
-  const reloadKey = 'rks-pipeline-reloads';
+  // Always (re)register /rks-sw.js so the latest SW+locale patches are picked up.
+  // /rks-sw.js is served no-store by the wrapper; register/update triggers a
+  // byte-check. When a new controller takes over, reload once to load patched chunks.
+  const reloadKey = 'rks-pipeline-reload';
   const isOurs = () => !!(navigator.serviceWorker.controller
     && navigator.serviceWorker.controller.scriptURL.endsWith('/rks-sw.js'));
-  let pipelineTries = 0;
   function installPipeline() {
     if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
-    if (isOurs()) {
-      sessionStorage.removeItem(reloadKey);
-      return;
-    }
-    if (pipelineTries++ >= 8) return;
-    navigator.serviceWorker.register('/rks-sw.js', { scope: '/' }).then(() => {
-      const activate = () => {
-        if (!isOurs()) return;
-        const reloads = Number(sessionStorage.getItem(reloadKey) || 0);
-        if (reloads >= 3) return;
-        sessionStorage.setItem(reloadKey, String(reloads + 1));
-        location.reload();
-      };
-      navigator.serviceWorker.addEventListener('controllerchange', activate, { once: true });
-      activate();
-    }).catch(() => {
-      setTimeout(installPipeline, 600);
-    });
+    const onController = () => {
+      if (!isOurs()) return;
+      if (sessionStorage.getItem(reloadKey) === '1') return;
+      sessionStorage.setItem(reloadKey, '1');
+      location.reload();
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', onController, { once: true });
+    navigator.serviceWorker.register('/rks-sw.js', { scope: '/', updateViaCache: 'none' }).then((reg) => {
+      // Force an update check against the no-store wrapper response.
+      reg.update().catch(() => {});
+      if (isOurs()) {
+        // Already controlled by our SW; clear reload guard so a future SW update can reload once.
+        sessionStorage.removeItem(reloadKey);
+      }
+    }).catch(() => {});
   }
   if (document.readyState === 'complete') {
-    setTimeout(installPipeline, 300);
+    installPipeline();
   } else {
-    window.addEventListener('load', () => setTimeout(installPipeline, 300), { once: true });
+    window.addEventListener('load', installPipeline, { once: true });
   }
 
   function normalize(cfg) {
