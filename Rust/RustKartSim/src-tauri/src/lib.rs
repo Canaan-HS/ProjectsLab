@@ -8,9 +8,19 @@ use std::path::PathBuf;
 use tauri::{webview::PageLoadEvent, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
-const INJECT_SCRIPT: &str = include_str!("inject.js");
-const PERF_SCRIPT: &str = include_str!("perf.js");
-const ZH_TW_SCRIPT: &str = include_str!("zh_tw.js");
+const INJECT_SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/rks_min/inject.js"));
+const PERF_SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/rks_min/perf.js"));
+const ZH_TW_SCRIPT_BR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/zh_tw.js.br"));
+
+fn zh_tw_script() -> &'static str {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        let mut raw = Vec::with_capacity(4 * 1024 * 1024);
+        brotli::BrotliDecompress(&mut &ZH_TW_SCRIPT_BR[..], &mut raw)
+            .expect("failed to decompress embedded zh_tw.js");
+        String::from_utf8(raw).expect("decompressed zh_tw.js is not valid UTF-8")
+    })
+}
 
 fn resolve_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RKS_DATA_DIR") {
@@ -55,7 +65,7 @@ fn initialization_script(config: &PerformanceConfig, data_dir: &std::path::Path)
     format!(
         "window.__RKS_PERF_CONFIG__ = {};\n{}\n{}\n{}\n{}",
         json,
-        ZH_TW_SCRIPT,
+        zh_tw_script(),
         perf_script,
         INJECT_SCRIPT,
         menu::injection_script(data_dir)

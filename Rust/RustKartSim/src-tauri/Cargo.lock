@@ -1554,6 +1554,7 @@ dependencies = [
 name = "kart_sim"
 version = "0.1.0"
 dependencies = [
+ "brotli",
  "serde",
  "serde_json",
  "tauri",

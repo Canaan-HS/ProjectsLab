@@ -14,8 +14,8 @@ use windows::{
 };
 
 const SW_URL: &str = "https://kartweb.app/rks-sw.js";
-const SW_JS: &str = include_str!("pipeline/sw.js");
-const SW_LOCALE_JS: &str = include_str!("pipeline/sw-locale.js");
+const SW_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/rks_min/sw.js"));
+const SW_LOCALE_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/rks_min/sw-locale.js"));
 
 pub unsafe fn install(webview: &ICoreWebView2, env: &ICoreWebView2Environment) {
     let filter = HSTRING::from(SW_URL);
