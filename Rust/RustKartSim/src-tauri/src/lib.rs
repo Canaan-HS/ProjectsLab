@@ -5,7 +5,7 @@ mod performance;
 
 use performance::{load_config, PerformanceConfig};
 use std::path::PathBuf;
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{webview::PageLoadEvent, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
 const INJECT_SCRIPT: &str = include_str!("inject.js");
@@ -91,9 +91,16 @@ pub fn run() {
                 .inner_size(1280.0, 800.0)
                 .maximized(true)
                 .resizable(true)
+                .visible(false)
                 .devtools(cfg!(debug_assertions))
                 .data_directory(webview_dir)
-                .initialization_script(initialization_script(&config, &data_dir));
+                .initialization_script(initialization_script(&config, &data_dir))
+                .on_page_load(|window, payload| {
+                    if matches!(payload.event(), PageLoadEvent::Finished) {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                });
 
             // Calling additional_browser_args replaces wry's defaults; performance.rs
             // always puts --disable-features=... back. Debug builds also open a
@@ -116,7 +123,18 @@ pub fn run() {
                     }
                 });
             }
-            let _ = window.set_focus();
+            // If navigation never completes (offline / DNS failure), reveal the
+            // maximized window anyway instead of leaving it hidden forever.
+            let fallback_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                if let Some(w) = fallback_handle.get_webview_window("main") {
+                    if !w.is_visible().unwrap_or(true) {
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                }
+            });
 
             let focus_window = window.clone();
             window.on_window_event(move |event| {
