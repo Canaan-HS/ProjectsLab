@@ -6,11 +6,13 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:zh-tw": "node scripts/build-zh-tw-map.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",
+    "opencc-js": "1.4.2",
     "typescript": "~7.1.2",
     "vite": "^8.4.6"
   }

@@ -3,7 +3,7 @@
  * Offline generator for src-tauri/src/zh_tw.js.
  *
  * Produces a pre-converted simplified -> Traditional Chinese lookup table
- * (OpenCC 1.4.2 `s2tw` + small phrase overrides + 賬號/賬戶 terminology fix).
+ * (OpenCC `cn->tw` + small phrase overrides + 賬號/賬戶 terminology fix).
  * At runtime the game only does `Map.get(s) ?? s`: no OpenCC trie and no
  * translation regex runs in the page.
  *
@@ -14,22 +14,47 @@
  *     wrapping a string twice never corrupts it (verified on the emitted table).
  *  3. No English/Korean catalog value (index 0/1 of translation tuples) is a key.
  *  4. Resource paths / URLs / JS regex fragments are excluded.
- *
- * Usage:
- *   node scripts/build-zh-tw-map.mjs [--src <client/src dir>] [--out <zh_tw.js>]
- *                                    [--stringbag <stringbag-extract.json>]
- *                                    [--opencc <local cn2t esm path>] [--offline]
+ *  5. Refuses to overwrite an existing table with one <95% of its entry count
+ *     unless --allow-shrink is passed (protects against omitted input sources).
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_OUT = path.resolve(__dirname, '../src-tauri/src/zh_tw.js');
-const DEFAULT_SRC = 'M:/Temp/KartSim-main/client/src';
-const DEFAULT_STRINGBAG = 'C:/rks-test/tmp/stringbag-extract.json';
-const OPENCC_CDN = 'https://cdn.jsdelivr.net/npm/opencc-js@1.4.2/dist/esm/cn2t.js';
-const LOCAL_OPENCC_FALLBACK = 'C:/rks-test/tmp/opencc-cdn-cn2t.mjs';
+const DEFAULT_BASE_URL = 'https://kartweb.app';
+const MIN_ENTRY_RATIO = 0.95;
+
+const USAGE = `Usage:
+  node scripts/build-zh-tw-map.mjs [options]
+  pnpm run build:zh-tw -- [options]
+
+Options (all input paths are explicit; nothing is read from hardcoded locations):
+  --src <dir>            Scan local client source dir (.ts/.json, excluding *.test.ts).
+                         Omit to skip local source scanning.
+  --stringbag <file>     JSON file of StringBag Chinese values: either an array of strings
+                         or { "cnValues": string[] } (from <m c="cn" v="...">). Omit to skip.
+  --chunks-cache <file>  Live JS chunk cache JSON ({ "/assets/x.js": "code" } or [[path, code], ...]).
+                         - Without --offline: crawl chunks from --base-url and write them to this file.
+                         - With --offline: read live chunks from this file instead of the network.
+  --offline              No network requests. Uses --chunks-cache (if given) for live chunks.
+  --base-url <url>       Origin for live chunk crawling (default: ${DEFAULT_BASE_URL}).
+  --opencc <file>        Optional path to an opencc-js ESM file exporting Converter.
+                         Default: the "opencc-js" devDependency installed via pnpm/npm.
+  --out <file>           Output path (default: ${DEFAULT_OUT}).
+  --allow-shrink         Allow writing a table smaller than 95% of an existing --out file.
+  -h, --help             Show this help message.
+
+Examples:
+  # Full online build (crawls live chunks and caches them for later offline runs):
+  pnpm run build:zh-tw -- --src <client/src> --stringbag <stringbag.json> --chunks-cache <chunks.json>
+
+  # Fully offline rebuild from previously saved inputs:
+  pnpm run build:zh-tw -- --offline --src <client/src> --stringbag <stringbag.json> --chunks-cache <chunks.json>
+`;
 
 // Phrase-level fixes for verified OpenCC 1.4.2 cross-word segmentation or
 // proper-noun mistakes found in the real corpus. Applied in a SINGLE regex pass
@@ -79,44 +104,63 @@ const PHRASE_OVERRIDES = {
   '莱恩准备': '萊恩準備',
 };
 
-function parseArgs(argv) {
-  const opts = {
-    src: DEFAULT_SRC,
-    out: DEFAULT_OUT,
-    opencc: null,
-    stringbag: DEFAULT_STRINGBAG,
-    offline: false,
-  };
-  for (let i = 2; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--offline') opts.offline = true;
-    else if (a === '--src') opts.src = argv[++i];
-    else if (a === '--out') opts.out = argv[++i];
-    else if (a === '--opencc') opts.opencc = argv[++i];
-    else if (a === '--stringbag') opts.stringbag = argv[++i];
+export function parseCliArgs(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    strict: true,
+    allowPositionals: false,
+    options: {
+      src: { type: 'string' },
+      stringbag: { type: 'string' },
+      'chunks-cache': { type: 'string' },
+      offline: { type: 'boolean', default: false },
+      'base-url': { type: 'string', default: DEFAULT_BASE_URL },
+      opencc: { type: 'string' },
+      out: { type: 'string', default: DEFAULT_OUT },
+      'allow-shrink': { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+  if (values.help) {
+    console.log(USAGE);
+    process.exit(0);
   }
-  return opts;
+  const resolvePath = (p) => (p === undefined ? undefined : path.resolve(p));
+  return {
+    src: resolvePath(values.src),
+    stringbag: resolvePath(values.stringbag),
+    chunksCache: resolvePath(values['chunks-cache']),
+    offline: values.offline,
+    baseUrl: values['base-url'].replace(/\/+$/, ''),
+    opencc: resolvePath(values.opencc),
+    out: resolvePath(values.out),
+    allowShrink: values['allow-shrink'],
+  };
+}
+
+function requireExistingFile(filePath, flag) {
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    throw new Error(`${flag} file not found: ${filePath}`);
+  }
+}
+
+function requireExistingDir(dirPath, flag) {
+  if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
+    throw new Error(`${flag} directory not found: ${dirPath}`);
+  }
 }
 
 async function loadOpenCC(opts) {
-  let code = null;
+  let mod;
   if (opts.opencc) {
-    code = fs.readFileSync(opts.opencc, 'utf8');
+    requireExistingFile(opts.opencc, '--opencc');
+    mod = await import(pathToFileURL(opts.opencc).href);
   } else {
-    if (!opts.offline) {
-      try {
-        const res = await fetch(OPENCC_CDN);
-        if (res.ok) code = await res.text();
-      } catch {
-        // fall through to local fallback
-      }
-    }
-    if (!code && fs.existsSync(LOCAL_OPENCC_FALLBACK)) {
-      code = fs.readFileSync(LOCAL_OPENCC_FALLBACK, 'utf8');
-    }
+    mod = await import('opencc-js/cn2t');
   }
-  if (!code) throw new Error('Cannot load opencc-js 1.4.2 (pass --opencc or check network).');
-  const mod = await import('data:text/javascript;base64,' + Buffer.from(code, 'utf8').toString('base64'));
+  if (typeof mod.Converter !== 'function') {
+    throw new Error('opencc-js module must export Converter.');
+  }
   const conv = mod.Converter({ from: 'cn', to: 'tw' });
 
   const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -248,10 +292,10 @@ function collectFromJson(value, candidates) {
   }
 }
 
-async function fetchLiveChunks() {
+async function fetchLiveChunks(baseUrl) {
   const texts = [];
   try {
-    const htmlRes = await fetch('https://kartweb.app/play');
+    const htmlRes = await fetch(baseUrl + '/play');
     const html = await htmlRes.text();
     const seed = [...html.matchAll(/\/assets\/[A-Za-z0-9_.-]+\.js/g)].map((m) => m[0]);
     const queue = [...new Set(seed)];
@@ -260,7 +304,7 @@ async function fetchLiveChunks() {
       const batch = queue.splice(0, 12);
       await Promise.all(batch.map(async (p) => {
         try {
-          const r = await fetch('https://kartweb.app' + p);
+          const r = await fetch(baseUrl + p);
           if (!r.ok) return;
           const t = await r.text();
           texts.push([p, t]);
@@ -282,15 +326,44 @@ async function fetchLiveChunks() {
   return texts;
 }
 
-async function main() {
-  const opts = parseArgs(process.argv);
+export function loadChunksCache(cachePath) {
+  const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+  const entries = Array.isArray(data) ? data : Object.entries(data);
+  return entries.filter((e) => Array.isArray(e) && typeof e[0] === 'string' && typeof e[1] === 'string');
+}
+
+function saveChunksCache(cachePath, liveChunks) {
+  const obj = {};
+  for (const [p, t] of [...liveChunks].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+    obj[p] = t;
+  }
+  fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+  fs.writeFileSync(cachePath, JSON.stringify(obj), 'utf8');
+}
+
+function countExistingEntries(outPath) {
+  if (!fs.existsSync(outPath)) return 0;
+  const text = fs.readFileSync(outPath, 'utf8');
+  const m = text.match(/^ {2}const RAW = (".*");$/m);
+  if (!m) return 0;
+  try {
+    const raw = JSON.parse(m[1]);
+    return raw ? raw.split('\x02').length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function main(argv = process.argv.slice(2)) {
+  const opts = parseCliArgs(argv);
   console.time('total');
   const toTw = await loadOpenCC(opts);
 
   const candidates = new Set();
   const protectedValues = new Set();
 
-  if (fs.existsSync(opts.src)) {
+  if (opts.src) {
+    requireExistingDir(opts.src, '--src');
     const files = walkFiles(opts.src);
     for (const f of files) {
       if (f.endsWith('.json')) {
@@ -304,17 +377,36 @@ async function main() {
     }
     console.log(`Local files scanned: ${files.length}, candidates so far: ${candidates.size}`);
   } else {
-    console.warn(`Local src dir not found (${opts.src}); using live chunks only.`);
+    console.log('No --src given; skipping local source scan.');
   }
 
-  const liveChunks = opts.offline ? [] : await fetchLiveChunks();
-  console.log(`Live chunks fetched: ${liveChunks.length}`);
+  let liveChunks = [];
+  if (opts.offline) {
+    if (opts.chunksCache) {
+      requireExistingFile(opts.chunksCache, '--chunks-cache');
+      liveChunks = loadChunksCache(opts.chunksCache);
+      console.log(`Live chunks loaded from --chunks-cache (offline): ${liveChunks.length}`);
+    } else {
+      console.log('Offline mode without --chunks-cache: skipping live JS chunks.');
+    }
+  } else {
+    liveChunks = await fetchLiveChunks(opts.baseUrl);
+    console.log(`Live chunks fetched from ${opts.baseUrl}: ${liveChunks.length}`);
+    if (opts.chunksCache) {
+      saveChunksCache(opts.chunksCache, liveChunks);
+      console.log(`Saved live chunks cache to: ${opts.chunksCache}`);
+    }
+  }
   for (const [, t] of liveChunks) collectFromText(t, candidates, protectedValues);
 
-  // StringBag c="cn" values extracted offline from game .rho/.rho5 packs (in-memory).
-  if (opts.stringbag && fs.existsSync(opts.stringbag)) {
+  // StringBag c="cn" values (from <m c="cn" v="..."> rows in StringBag resources).
+  if (opts.stringbag) {
+    requireExistingFile(opts.stringbag, '--stringbag');
     const sb = JSON.parse(fs.readFileSync(opts.stringbag, 'utf8'));
-    const cnValues = Array.isArray(sb.cnValues) ? sb.cnValues : [];
+    const cnValues = Array.isArray(sb) ? sb : sb?.cnValues;
+    if (!Array.isArray(cnValues)) {
+      throw new Error('--stringbag JSON must be an array of strings or an object with a "cnValues" string array.');
+    }
     let added = 0;
     for (const v of cnValues) {
       if (typeof v !== 'string') continue;
@@ -324,7 +416,7 @@ async function main() {
     }
     console.log(`StringBag cnValues loaded: ${cnValues.length}, new candidates added: ${added}`);
   } else {
-    console.warn(`StringBag extract not found (${opts.stringbag}); skipping StringBag candidates.`);
+    console.log('No --stringbag given; skipping StringBag candidates.');
   }
 
   // Explicit fixed tokens used by patched zh-CN branches / fallbacks.
@@ -503,12 +595,25 @@ async function main() {
 })();
 `;
 
-  fs.mkdirSync(path.dirname(opts.out), { recursive: true });
-  fs.writeFileSync(opts.out, js, 'utf8');
-  const { execFileSync } = await import('node:child_process');
-  execFileSync(process.execPath, ['--check', opts.out], { stdio: 'pipe' });
+  const existingCount = countExistingEntries(opts.out);
+  if (!opts.allowShrink && existingCount > 0 && pairs.length < existingCount * MIN_ENTRY_RATIO) {
+    throw new Error(
+      `Refusing to overwrite ${opts.out}: new table has ${pairs.length} entries, below ${MIN_ENTRY_RATIO * 100}% of existing ${existingCount}.\n` +
+      'An input source was likely omitted (check --src, --stringbag, and live chunks via --chunks-cache or online fetch).\n' +
+      'Pass the missing inputs, or pass --allow-shrink if this reduction is intentional.'
+    );
+  }
 
-  // Sanity check runtime build time and lookup behavior in-process on emitted JS.
+  // Verify emitted code (syntax + full lookup roundtrip) before touching opts.out.
+  fs.mkdirSync(path.dirname(opts.out), { recursive: true });
+  const tmpOut = path.join(path.dirname(opts.out), `.zh_tw.check-${process.pid}.js`);
+  try {
+    fs.writeFileSync(tmpOut, js, 'utf8');
+    execFileSync(process.execPath, ['--check', tmpOut], { stdio: 'pipe' });
+  } finally {
+    if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+  }
+
   new Function(js)();
   const t0 = performance.now();
   globalThis.__RKS_TO_TW__('语言'); // trigger lazy build
@@ -518,24 +623,30 @@ async function main() {
     if (globalThis.__RKS_TO_TW__(k) !== v) throw new Error('Lookup mismatch for key: ' + k);
     if (globalThis.__RKS_TO_TW__(v) !== v) throw new Error('Runtime non-idempotent value: ' + v);
   }
+  for (const [k, expected] of [['语言', '語言'], ['经验', '經驗'], ['正在加载游戏资源', '正在加載遊戲資源']]) {
+    if (finalMap.has(k) && globalThis.__RKS_TO_TW__(k) !== expected) {
+      throw new Error('Sample lookup verification failed for: ' + k);
+    }
+  }
+  if (globalThis.__RKS_TO_TW__('Hello') !== 'Hello' || globalThis.__RKS_TO_TW__('설정') !== '설정') {
+    throw new Error('Non-Chinese passthrough verification failed');
+  }
+
+  fs.writeFileSync(opts.out, js, 'utf8');
 
   console.log(`Wrote ${opts.out}`);
   console.log(`Entries: ${pairs.length}, file size: ${(Buffer.byteLength(js, 'utf8') / 1024).toFixed(1)} KB, map build: ${buildMs.toFixed(1)} ms`);
   const samples = ['语言', '经验', '金币', '个', '随机导弹', '正在加载游戏资源', '乌云', '查看道具说明', '城镇 万里长城赛道'];
   for (const s of samples) console.log(`  sample ${JSON.stringify(s)} -> ${JSON.stringify(globalThis.__RKS_TO_TW__(s))}`);
-  const accountSamples = [...finalMap].filter(([, v]) => v.includes('帳號')).slice(0, 5);
+  const accountSamples = [...finalMap].filter(([k, v]) => v.includes('帳號') && k.length <= 40).slice(0, 5);
   console.log('  帳號 samples:', JSON.stringify(accountSamples));
-  if (globalThis.__RKS_TO_TW__('语言') !== '語言' ||
-      globalThis.__RKS_TO_TW__('经验') !== '經驗' ||
-      globalThis.__RKS_TO_TW__('正在加载游戏资源') !== '正在加載遊戲資源' ||
-      globalThis.__RKS_TO_TW__('Hello') !== 'Hello' ||
-      globalThis.__RKS_TO_TW__('설정') !== '설정') {
-    throw new Error('Sample lookup verification failed');
-  }
   console.timeEnd('total');
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  main().catch((e) => {
+    console.error(e instanceof Error ? e.message : e);
+    process.exit(1);
+  });
+}

@@ -11,6 +11,9 @@ importers:
       '@tauri-apps/cli':
         specifier: ^2.13.1
         version: 2.13.1
+      opencc-js:
+        specifier: 1.4.2
+        version: 1.4.2
       typescript:
         specifier: ~7.1.2
         version: 7.1.2
@@ -432,6 +435,9 @@ packages:
     cpu: [x64, arm64]
     os: [win32]
 
+  opencc-js@1.4.2:
+    resolution: {integrity: sha512-EdcspgdROiCCZDM+jZR6Pa670xW+EW2QhctPBQ8gRjg6lrx4IHEl+2s+kt5izk/TkxVRgdWuFgaGkaEdIUfdaw==}
+
   picocolors@1.1.1:
     resolution: {integrity: sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==}
 
@@ -732,6 +738,8 @@ snapshots:
 
   napi-windows-process-start-time@0.1.0:
     optional: true
+
+  opencc-js@1.4.2: {}
 
   picocolors@1.1.1: {}
 
