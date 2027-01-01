@@ -217,11 +217,139 @@
     }
   }
 
+  const PATCH_STATUS = (self.__RKS_SW_PATCH_STATUS__ = self.__RKS_SW_PATCH_STATUS__ || {
+    startedAt: new Date().toISOString(),
+    localeRules: {},
+    uiClassRules: {},
+    uiClass: null,
+    formats: null,
+    events: [],
+  });
+  function recordPatch(scope, name, info) {
+    try {
+      const bucket = scope === 'locale' ? PATCH_STATUS.localeRules
+        : scope === 'ui' ? PATCH_STATUS.uiClassRules
+        : PATCH_STATUS;
+      if (scope === 'locale' || scope === 'ui') bucket[name] = info;
+      else bucket[name] = info;
+      PATCH_STATUS.events.push({ at: new Date().toISOString(), scope, name, ...info });
+      if (PATCH_STATUS.events.length > 200) PATCH_STATUS.events.splice(0, PATCH_STATUS.events.length - 200);
+      const msg = `[RKS patch][sw] ${scope}:${name} applied=${!!info.applied}${info.reason ? ' reason=' + info.reason : ''}`;
+      (info.applied ? console.log : console.warn)(msg, info.detail || '');
+    } catch (_) {}
+  }
+
   function patchLocale(text) {
     if (typeof text !== 'string') return text;
     let out = text;
-    for (const rule of RULES) out = applyRule(out, rule);
+    let matched = 0;
+    for (const rule of RULES) {
+      const before = out;
+      out = applyRule(out, rule);
+      const applied = out !== before;
+      if (applied) matched++;
+      recordPatch('locale', rule.name || 'unnamed', { applied, reason: applied ? 'matched' : 'no-op/skip' });
+    }
+    PATCH_STATUS.locale = { id: 'sw.locale.rules', applied: matched > 0, reason: `matched ${matched}/${RULES.length}`, matched, total: RULES.length, at: new Date().toISOString() };
+    try { console.log('[RKS patch][sw] sw.locale.rules applied=' + (matched>0) + ' matched=' + matched + '/' + RULES.length); } catch (_) {}
     return out;
+  }
+
+  // Garage runtime optimization support: export internal class references from
+  // /assets/ui-*.js as globalThis.__RKS_UI_CLASSES__ so perf.js can wrap their
+  // prototypes (render coalescing, model LRU, compositor layer normalization).
+  // All-or-nothing fail-open: if any anchor count or export anchor differs from
+  // expectations, return the input text unchanged.
+  const UI_CLASS_RULES = [
+    {
+      needles: ['subTabs(){', '}filteredItems('],
+      re: /(?<view>[\w$]+)=class extends (?<base>[\w$]+)\{subTabs\(\)\{return [\w$]+\(this\)\}filteredItems\(\)/g,
+      keys: ['view', 'base'],
+    },
+    {
+      needles: ['createCanvas:', 'super('],
+      re: /(?<drawing>[\w$]+)=class extends (?<comp>[\w$]+)\{constructor\((?<arg>[\w$]+)\)\{super\(\k<arg>,\{createCanvas:/g,
+      keys: ['comp'],
+    },
+    {
+      needles: ['desiredEquipment=new Set'],
+      re: /(?<live>[\w$]+)=class\{[^{}]*desiredEquipment=new Set/g,
+      keys: ['live'],
+    },
+  ];
+
+  function patchUiPerf(text, pathname) {
+    try {
+      if (typeof text !== 'string') return text;
+      if (pathname !== undefined && !/^\/assets\/ui-[^/]+\.js$/.test(pathname)) return text;
+      if (text.includes('__RKS_UI_CLASSES__')) {
+        recordPatch('ui', 'ui_class_export', { applied: true, reason: 'already-present', detail: { pathname } });
+        PATCH_STATUS.uiClass = { applied: true, reason: 'already-present', pathname };
+        return text;
+      }
+      for (const rule of UI_CLASS_RULES) {
+        for (const needle of rule.needles) {
+          if (!text.includes(needle)) {
+            recordPatch('ui', 'ui_class_export', { applied: false, reason: 'needle-miss', detail: { pathname, needle } });
+            PATCH_STATUS.uiClass = { applied: false, reason: 'needle-miss', pathname, needle };
+            return text;
+          }
+        }
+      }
+      if (!text.includes('this.imageIds') || !text.includes('rasterize(')) {
+        recordPatch('ui', 'ui_class_export', { applied: false, reason: 'anchor-miss-imageIds/rasterize', detail: { pathname } });
+        PATCH_STATUS.uiClass = { applied: false, reason: 'anchor-miss-imageIds/rasterize', pathname };
+        return text;
+      }
+      if (!text.includes('export{')) {
+        recordPatch('ui', 'ui_class_export', { applied: false, reason: 'no-export-anchor', detail: { pathname } });
+        PATCH_STATUS.uiClass = { applied: false, reason: 'no-export-anchor', pathname };
+        return text;
+      }
+
+      const found = {};
+      let maxIdx = 0;
+      for (let i = 0; i < UI_CLASS_RULES.length; i++) {
+        const rule = UI_CLASS_RULES[i];
+        const ms = [...text.matchAll(new RegExp(rule.re.source, 'g'))];
+        if (ms.length !== 1) {
+          recordPatch('ui', 'ui_class_export', { applied: false, reason: 'regex-match-count', detail: { pathname, ruleIndex: i, count: ms.length, keys: rule.keys } });
+          PATCH_STATUS.uiClass = { applied: false, reason: 'regex-match-count', pathname, ruleIndex: i, count: ms.length };
+          return text;
+        }
+        const m = ms[0];
+        for (const key of rule.keys) {
+          const name = m.groups[key];
+          if (!name || !/^[\w$]+$/.test(name)) {
+            recordPatch('ui', 'ui_class_export', { applied: false, reason: 'bad-capture', detail: { pathname, key, name } });
+            PATCH_STATUS.uiClass = { applied: false, reason: 'bad-capture', pathname, key };
+            return text;
+          }
+          found[key] = name;
+        }
+        if (m.index > maxIdx) maxIdx = m.index;
+      }
+
+      const exportIdx = text.indexOf('export{');
+      if (exportIdx === -1 || text.indexOf('export{', exportIdx + 1) !== -1 || exportIdx < maxIdx) {
+        recordPatch('ui', 'ui_class_export', { applied: false, reason: 'export-anchor-unsafe', detail: { pathname, exportIdx, maxIdx } });
+        PATCH_STATUS.uiClass = { applied: false, reason: 'export-anchor-unsafe', pathname };
+        return text;
+      }
+      const inject = 'globalThis.__RKS_UI_CLASSES__={Selection:' + found.view +
+        ',Base:' + found.base +
+        ',Compositor:' + found.comp +
+        ',LivePanels:' + found.live + '};' +
+        'try{console.log("[RKS patch][sw] ui_class_export applied=true",{Selection:"' + found.view + '",Base:"' + found.base + '",Compositor:"' + found.comp + '",LivePanels:"' + found.live + '",pathname:"' + pathname + '"});}catch(_){}';
+      const out = text.slice(0, exportIdx) + ';' + inject + text.slice(exportIdx);
+      recordPatch('ui', 'ui_class_export', { applied: true, reason: 'matched', detail: { pathname, ...found } });
+      PATCH_STATUS.uiClass = { applied: true, reason: 'matched', pathname, ...found };
+      return out;
+    } catch (e) {
+      recordPatch('ui', 'ui_class_export', { applied: false, reason: 'exception', detail: { pathname, error: String(e && (e.message || e)) } });
+      PATCH_STATUS.uiClass = { applied: false, reason: 'exception', pathname, error: String(e && (e.message || e)) };
+      return text;
+    }
   }
 
   // Chain onto sw.js's formats patcher: Toon PNG patches always win, locale
@@ -232,11 +360,36 @@
       const base = basePatchFormats(text);
       try {
         return patchLocale(base);
-      } catch (_) {
+      } catch (e) {
+        recordPatch('locale', 'patchLocale', { applied: false, reason: 'exception', detail: { error: String(e && (e.message || e)) } });
         return base;
       }
     };
   }
+
+  // Expose SW patch status for CDP/debug (service worker global).
+  try {
+    self.__RKS_SW_PATCH_STATUS_API__ = {
+      getStatus() { return JSON.parse(JSON.stringify(PATCH_STATUS)); },
+    };
+  } catch (_) {}
+
+  // Answer status requests from pages (CDP/client debug).
+  self.addEventListener('message', (event) => {
+    try {
+      const data = event.data || {};
+      if (data && data.__rks === 'get-sw-patch-status') {
+        const payload = { __rks: 'sw-patch-status', status: PATCH_STATUS };
+        if (event.source && typeof event.source.postMessage === 'function') {
+          event.source.postMessage(payload);
+        } else if (self.clients && self.clients.matchAll) {
+          event.waitUntil(self.clients.matchAll({ includeUncontrolled: true, type: 'window' }).then((clients) => {
+            for (const c of clients) c.postMessage(payload);
+          }));
+        }
+      }
+    } catch (_) {}
+  });
 
   self.addEventListener('fetch', (event) => {
     try {
@@ -261,7 +414,7 @@
         if (!headers.has('content-type')) {
           headers.set('content-type', 'text/javascript; charset=utf-8');
         }
-        const body = patchLocale(await response.text());
+        const body = patchUiPerf(patchLocale(await response.text()), url.pathname);
         return new Response(body, {
           status: response.status,
           statusText: response.statusText,

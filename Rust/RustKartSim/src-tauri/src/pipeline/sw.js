@@ -21,14 +21,28 @@ const PATCHES = [
 ];
 
 function patchFormats(text) {
+  const status = (self.__RKS_SW_PATCH_STATUS__ = self.__RKS_SW_PATCH_STATUS__ || {
+    startedAt: new Date().toISOString(),
+    localeRules: {},
+    uiClassRules: {},
+    uiClass: null,
+    formats: null,
+    events: [],
+  });
+  let applied = 0;
   for (const [from, to] of PATCHES) {
     if (!text.includes(from)) {
       // Upstream bundle changed; serve the original untouched rather than
       // risking a corrupted module.
+      status.formats = { id: 'sw.formats.toon_yield', applied: false, reason: 'needle-miss', matched: applied, total: PATCHES.length, missing: from.slice(0, 80), at: new Date().toISOString() };
+      try { console.warn('[RKS patch][sw] sw.formats.toon_yield applied=false reason=needle-miss matched=' + applied + '/' + PATCHES.length); } catch (_) {}
       return text;
     }
     text = text.replace(from, to);
+    applied++;
   }
+  status.formats = { id: 'sw.formats.toon_yield', applied: true, reason: 'matched', matched: applied, total: PATCHES.length, at: new Date().toISOString() };
+  try { console.log('[RKS patch][sw] sw.formats.toon_yield applied=true matched=' + applied + '/' + PATCHES.length); } catch (_) {}
   return text;
 }
 
