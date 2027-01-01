@@ -8,6 +8,8 @@ use brotli::enc::backward_references::{BrotliEncoderMode, BrotliEncoderParams};
 // (source relative to src-tauri, output filename under OUT_DIR/rks_min, run terser in release)
 const EMBEDDED_JS: &[(&str, &str, bool)] = &[
     ("src/inject.js", "inject.js", true),
+    ("src/patches/manifest.js", "patch-manifest.js", true),
+    ("src/patches/injector.js", "patch-injector.js", true),
     ("src/perf.js", "perf.js", true),
     ("src/menu/menu.js", "menu.js", true),
     ("src/pipeline/sw-locale.js", "sw-locale.js", true),
