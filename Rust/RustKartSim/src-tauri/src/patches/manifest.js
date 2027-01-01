@@ -17,7 +17,8 @@
       { id: 'rt.dpr_cap',            category: 'runtime', enabled: true,  target: 'window.devicePixelRatio',                   desc: 'Override DPR by config dpr_cap (live via F6/applyConfig).' },
       { id: 'rt.desync_2d',          category: 'runtime', enabled: true,  target: 'HTMLCanvasElement.prototype.getContext',    desc: 'Request desynchronized 2D canvas context when enabled.' },
       { id: 'rt.aux_throttle',       category: 'runtime', enabled: true,  target: 'Garage/Shop auxiliary draw methods',         desc: 'Throttle auxiliary part-model preview redraws by garage_throttle_ms.' },
-      { id: 'rt.garage_hooks',       category: 'runtime', enabled: true,  target: 'ui-*.js Selection/Base/LivePanels classes',  desc: 'Garage hooks: render coalesce + model LRU (runtime fallback when SW export misses).' },
+      { id: 'rt.garage_hooks',       category: 'runtime', enabled: true,  target: 'ui-*.js Selection/Base/LivePanels classes',  desc: 'Garage hooks: render coalesce + model LRU (SW export or runtime scan of ready/* garage-family views).' },
+      { id: 'rt.dom_list_coalesce',  category: 'runtime', enabled: true,  target: 'DOM .item-inventory-grid replaceChildren',  desc: 'Coalesce rapid DOM list rebuilds (small-house My Items grid) to one rAF; shop excluded.' },
 
       // ---- service worker patches (sw.js / sw-locale.js) ----
       { id: 'sw.formats.toon_yield', category: 'sw',      enabled: true,  target: '/assets/formats-*.js',                     desc: 'Insert await yield points into Toon PNG decode (Ef/Tf) to avoid long tasks.' },

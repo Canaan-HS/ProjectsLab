@@ -182,6 +182,60 @@
   }
 
   // Auxiliary garage/shop part-model previews (drawAuxiliaryPanel / renderPartModels).
+
+  // DOM list coalesce: small-house "My items" grid rebuilds all cards via
+  // replaceChildren() on every type/search change. Coalesce rapid rebuilds to one
+  // rAF (last wins) to avoid long main-thread jank on click. Narrow selector only.
+  // Shop is intentionally excluded (already ok).
+  function installDomListCoalesce() {
+    if (S.domListCoalesceInstalled) return;
+    if (!patchEnabled('rt.dom_list_coalesce', true)) {
+      patchReport('rt.dom_list_coalesce', { applied:false, skipped:true, reason:'disabled-by-config' });
+      return;
+    }
+    const proto = globalThis.Element && globalThis.Element.prototype;
+    const orig = proto && proto.replaceChildren;
+    if (typeof orig !== 'function') {
+      patchReport('rt.dom_list_coalesce', { applied:false, reason:'replaceChildren-missing' });
+      return;
+    }
+    const SEL = '.item-inventory-grid';
+    const pending = new WeakMap(); // el -> {nodes, raf}
+    const should = (el) => {
+      try {
+        if (!el || el.nodeType !== 1) return false;
+        if (typeof el.matches === 'function' && el.matches(SEL)) return true;
+        return false;
+      } catch (_) { return false; }
+    };
+    proto.replaceChildren = function (...nodes) {
+      const el = this;
+      if (!should(el)) return orig.apply(el, nodes);
+      const prev = pending.get(el);
+      if (prev && prev.raf) {
+        // burst: collapse to last update within same frame
+        prev.nodes = nodes;
+        return undefined;
+      }
+      // first call runs immediately (preserves sync semantics like scrollTop reads)
+      const r = orig.apply(el, nodes);
+      // open a short coalesce window for burst follow-ups
+      const rec = { nodes: null, raf: 0 };
+      rec.raf = requestAnimationFrame(() => {
+        const cur = pending.get(el);
+        if (!cur || cur !== rec) return;
+        pending.delete(el);
+        if (cur.nodes) {
+          try { orig.call(el, ...cur.nodes); }
+          catch (e) { try { orig.apply(el, cur.nodes); } catch (_) {} }
+        }
+      });
+      pending.set(el, rec);
+      return r;
+    };
+    S.domListCoalesceInstalled = true;
+    patchReport('rt.dom_list_coalesce', { applied:true, reason:'wrapped', details:{ selector: SEL } });
+  }
   const lastDrawByGate = S.lastDrawByGate;
 
   function gateAuxiliary(original) {
@@ -700,19 +754,80 @@
     if (!force && !needView && !needLive) return true;
     try {
       const app = window.__kartRenderQaApp;
-      const ag = app && app.ready && app.ready.activeGarage;
-      if (!ag) {
-        U.stats.runtimeFallback = 'waiting:no-activeGarage';
+      const ready = app && app.ready;
+      if (!ready || typeof ready !== 'object') {
+        U.stats.runtimeFallback = 'waiting:no-ready';
         return false;
       }
-      const Selection = ag.constructor;
+
+      const isViewLike = (v) => {
+        if (!v || typeof v !== 'object') return false;
+        const proto = Object.getPrototypeOf(v);
+        return !!(
+          proto && typeof proto.render === 'function' &&
+          typeof v.onAnimationFrame === 'function' &&
+          ('frozen' in v) && ('shown' in v) &&
+          (v.livePanels || v.drawing)
+        );
+      };
+      const isLiveLike = (v) => {
+        if (!v || typeof v !== 'object') return false;
+        const p = v.constructor && v.constructor.prototype;
+        return !!(p && typeof p.syncKarts === 'function' && typeof p.syncCharacters === 'function' && typeof p.syncEquipment === 'function');
+      };
+
+      // Source-root-ish fallback: scan ready for any garage-family view (activeGarage,
+      // activeHouseGarage, etc.) instead of hardcoding a single key.
+      const seen = new Set();
+      const candidates = [];
+      const pushObj = (v, path) => {
+        if (!v || typeof v !== 'object' || seen.has(v)) return;
+        seen.add(v);
+        candidates.push({ v, path });
+      };
+      for (const k of Object.keys(ready)) {
+        let v; try { v = ready[k]; } catch (_) { continue; }
+        pushObj(v, 'ready.' + k);
+        // shallow one-level scan for nested holders (e.g. coordinator-like objects)
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          for (const k2 of Object.keys(v)) {
+            if (k2.length > 60) continue;
+            let v2; try { v2 = v[k2]; } catch (_) { continue; }
+            if (v2 && typeof v2 === 'object') pushObj(v2, 'ready.' + k + '.' + k2);
+          }
+        }
+      }
+
+      let ag = null;
+      let agPath = null;
+      for (const c of candidates) {
+        if (isViewLike(c.v)) { ag = c.v; agPath = c.path; break; }
+      }
+      // If no full view found, still try to discover LivePanels/Compositor from any object.
+      let livePanels = ag && ag.livePanels;
+      let drawing = ag && ag.drawing;
+      if (!livePanels || !drawing) {
+        for (const c of candidates) {
+          const v = c.v;
+          if (!livePanels && isLiveLike(v)) livePanels = v;
+          if (!livePanels && v && isLiveLike(v.livePanels)) livePanels = v.livePanels;
+          if (!drawing && v && v.drawing && v.drawing.constructor && typeof v.drawing.constructor.prototype?.flush === 'function') drawing = v.drawing;
+          if (livePanels && drawing) break;
+        }
+      }
+
+      if (!ag && !livePanels) {
+        U.stats.runtimeFallback = 'waiting:no-garage-like-view';
+        U.stats.runtimeFallbackDetail = { scanned: candidates.length };
+        return false;
+      }
+
+      const Selection = ag && ag.constructor;
       const Base = Selection && Object.getPrototypeOf(Selection);
-      const livePanels = ag.livePanels || null;
       const LivePanels = livePanels && livePanels.constructor;
-      const drawing = ag.drawing || null;
       const Compositor = drawing && drawing.constructor;
 
-      const okBase = !!(Base && Base.prototype && typeof Base.prototype.render === 'function'
+      const okBase = !!(ag && Base && Base.prototype && typeof Base.prototype.render === 'function'
         && typeof ag.onAnimationFrame === 'function');
       const okComp = !!(Compositor && Compositor.prototype
         && typeof Compositor.prototype.flush === 'function'
@@ -722,28 +837,30 @@
         && typeof LivePanels.prototype.syncCharacters === 'function'
         && typeof LivePanels.prototype.syncEquipment === 'function');
 
-      if (!okBase || !okComp) {
+      const classes = {};
+      if (okBase) { classes.Selection = Selection; classes.Base = Base; }
+      if (okComp) classes.Compositor = Compositor;
+      if (okLp) classes.LivePanels = LivePanels;
+      if (!classes.Base && !classes.LivePanels && !classes.Compositor) {
         U.stats.runtimeFallback = 'waiting:shape-mismatch';
-        U.stats.runtimeFallbackDetail = { okBase, okComp, okLp, base: Base && Base.name, comp: Compositor && Compositor.name, lp: LivePanels && LivePanels.name };
+        U.stats.runtimeFallbackDetail = { okBase, okComp, okLp, agPath, scanned: candidates.length };
         return false;
       }
 
-      const classes = { Selection, Base, Compositor };
-      if (okLp) classes.LivePanels = LivePanels;
-      const ok = installUiHooks(classes, okLp ? 'runtime' : 'runtime(partial:no-livepanels)');
-      U.stats.runtimeFallback = okLp ? 'ok' : 'partial:no-livepanels';
+      const src = (agPath ? ('runtime:' + agPath) : 'runtime:scan') + (!okBase ? '(no-view)' : '') + (!okLp ? '(no-livepanels)' : '') + (!okComp ? '(no-compositor)' : '');
+      const ok = installUiHooks(classes, src);
+      U.stats.runtimeFallback = ok ? (okLp && okBase && okComp ? 'ok' : 'partial') : 'no-hooks-installed';
       U.stats.runtimeFallbackDetail = {
-        okBase, okComp, okLp,
+        okBase, okComp, okLp, agPath,
         selection: Selection && Selection.name,
         base: Base && Base.name,
         livePanels: LivePanels && LivePanels.name,
         compositor: Compositor && Compositor.name,
+        scanned: candidates.length,
       };
       U.stats.runtimeFallbackAt = new Date().toISOString();
-      if (ok && okLp) {
-        console.log('[RKS patch] perf.ui_hooks runtime fallback installed', U.stats.runtimeFallbackDetail);
-      }
-      return ok && okLp;
+      if (ok) console.log('[RKS patch] perf.ui_hooks runtime fallback installed', U.stats.runtimeFallbackDetail);
+      return ok && (!needLive || okLp) && (!needView || okBase);
     } catch (e) {
       pushHookError('runtime fallback: ' + (e && (e.message || e)));
       markPatch('rt.garage_hooks', false, 'runtime-exception', { error: String(e && (e.message || e)) });
@@ -801,7 +918,9 @@
   applyDpr(S.config.dpr_cap);
   applyDesynchronized();
   installGarageThrottle();
+  installDomListCoalesce();
   window.addEventListener('load', installGarageThrottle, { once: true });
+  window.addEventListener('load', installDomListCoalesce, { once: true });
   if (!S.throttleTimer) {
     S.throttleTimer = setInterval(installGarageThrottle, 2000);
   }
