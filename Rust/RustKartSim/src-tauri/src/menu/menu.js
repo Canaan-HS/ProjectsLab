@@ -59,27 +59,32 @@
           <div class="rks-card">
             <div class="rks-row">
               <label>模式</label>
-              <select class="rks-select" disabled>
-                <option>領取次數</option>
-                <option>目標點券</option>
-                <option>領到上限</option>
+              <select class="rks-select" data-coupon="mode">
+                <option value="count" selected>領取次數</option>
+                <option value="until-closed">領到上限/關閉</option>
               </select>
             </div>
             <div class="rks-row">
-              <label>數量</label>
-              <input class="rks-input" type="number" min="1" value="10" disabled />
+              <label>次數</label>
+              <input class="rks-input" data-coupon="count" type="number" min="1" value="10" />
             </div>
             <div class="rks-row">
-              <button class="rks-btn rks-btn-primary" type="button" disabled>開始</button>
-              <button class="rks-btn" type="button" disabled>停止</button>
+              <label>間隔(ms)</label>
+              <input class="rks-input" data-coupon="interval" type="number" min="300" step="100" value="800" />
             </div>
-            <p class="rks-hint">每次獨立 requestId，共用 300 次/分鐘寫入配額。</p>
+            <div class="rks-row">
+              <button class="rks-btn rks-btn-primary" type="button" data-action="coupon-claim-once">領取一次</button>
+              <button class="rks-btn" type="button" data-action="coupon-auto-start">批量領取</button>
+              <button class="rks-btn" type="button" data-action="coupon-auto-stop">停止操作</button>
+            </div>
+            <p class="rks-hint">每次領取使用獨立 requestId。領取後遊戲內點券顯示可能不會立刻更新（可重開商店/重整確認）。</p>
           </div>
           <div class="rks-card">
-            <div class="rks-kv"><span>已領取次數</span><strong>0</strong></div>
-            <div class="rks-kv"><span>累計點券</span><strong>0</strong></div>
+            <div class="rks-kv"><span>本次已領取次數</span><strong data-coupon="claimed">0</strong></div>
+            <div class="rks-kv"><span>本次累計點券</span><strong data-coupon="total">0</strong></div>
+            <div class="rks-kv"><span>最後結果</span><strong data-coupon="last">-</strong></div>
           </div>
-          <div class="rks-placeholder">功能尚未啟用</div>
+          <pre class="rks-debug-pre" data-coupon="log" style="max-height:160px;overflow:auto;white-space:pre-wrap;margin:0;"></pre>
         </section>
 
         <section class="rks-menu-pane" data-pane="shop" hidden>
@@ -448,6 +453,252 @@
       }
     }
 
+    // --- coupon (free coupon claim) ---
+    const couponState = {
+      running: false,
+      stopRequested: false,
+      claimed: 0,
+      totalGranted: 0,
+      last: '-',
+      log: [],
+    };
+    function couponSet(key, value) {
+      const el = root.querySelector(`[data-coupon="${key}"]`);
+      if (el) el.textContent = value == null ? '-' : String(value);
+    }
+    function couponLog(line) {
+      const ts = new Date().toLocaleTimeString();
+      couponState.log.push(`[${ts}] ${line}`);
+      if (couponState.log.length > 120) couponState.log.splice(0, couponState.log.length - 120);
+      couponSet('log', couponState.log.join('\n'));
+    }
+    function couponRender() {
+      couponSet('claimed', couponState.claimed);
+      couponSet('total', couponState.totalGranted);
+      couponSet('last', couponState.last);
+    }
+    function newRequestId() {
+      const c = globalThis.crypto;
+      if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+      const bytes = new Uint8Array(16);
+      if (c && typeof c.getRandomValues === 'function') c.getRandomValues(bytes);
+      else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+      return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+    }
+    function getSessionToken() {
+      try {
+        const origin = location.origin;
+        const direct = localStorage.getItem(`kartsim.multiplayer.session:${origin}`);
+        if (direct) return direct;
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('kartsim.multiplayer.session:')) {
+            const v = localStorage.getItem(k);
+            if (v) return v;
+          }
+        }
+      } catch (_) {}
+      return null;
+    }
+    async function couponApi(path, init) {
+      const token = getSessionToken();
+      const headers = Object.assign({ Accept: 'application/json' }, (init && init.headers) || {});
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(path, Object.assign({ credentials: 'include' }, init || {}, { headers }));
+      let body = null;
+      try { body = await res.json(); } catch (_) {}
+      return { res, body };
+    }
+    function couponErrCode(res, body) {
+      if (body && typeof body === 'object') {
+        const c = body.error || body.code;
+        if (typeof c === 'string' && /^[A-Z0-9_]{1,64}$/.test(c)) return c;
+      }
+      if (res.status === 401) return 'LOGIN_REQUIRED';
+      if (res.status === 429) return 'TOO_MANY_ATTEMPTS';
+      if (res.status === 503) return 'DATA_SERVICE_UNAVAILABLE';
+      return `HTTP_${res.status}`;
+    }
+    function formatGrant(g) {
+      if (!g || typeof g !== 'object') return '-';
+      const parts = [];
+      if (Number(g.coupon)) parts.push(`${Number(g.coupon)} 點券`);
+      if (Number(g.lucci)) parts.push(`${Number(g.lucci)} Lucci`);
+      if (Number(g.koin)) parts.push(`${Number(g.koin)} KOIN`);
+      return parts.length ? parts.join(' / ') : '無';
+    }
+    async function refreshCouponStatus() {
+      try {
+        couponSet('status', '查詢中...');
+        const { res, body } = await couponApi('/api/shop/free-coupon', { method: 'GET', cache: 'no-store' });
+        if (!res.ok) {
+          const code = couponErrCode(res, body);
+          couponSet('status', `查詢失敗 (${code})`);
+          couponLog(`查詢狀態失敗: ${code}`);
+          return null;
+        }
+        const enabled = !!(body && body.enabled);
+        const grantText = formatGrant(body);
+        const text = enabled ? `可領取（每次 ${grantText}）` : `目前關閉（每次 ${grantText}）`;
+        couponSet('status', text);
+        couponLog(`狀態: ${text}`);
+        return body;
+      } catch (e) {
+        couponSet('status', `查詢錯誤: ${String(e && (e.message || e))}`);
+        couponLog(`查詢狀態錯誤: ${String(e && (e.message || e))}`);
+        return null;
+      }
+    }
+    async function bestEffortSessionRefresh() {
+      // Direct API claim does not auto-update in-game UI. Try to nudge existing session.
+      // Rust webview eval has same JS context as page (no extra privilege for module-private symbols).
+      try {
+        const seen = new Set();
+        const refreshed = [];
+        const tryRefresh = async (obj, path) => {
+          if (!obj || (typeof obj !== 'object' && typeof obj !== 'function') || seen.has(obj)) return false;
+          seen.add(obj);
+          const hasRefresh = typeof obj.refresh === 'function';
+          const looksLikeSession = hasRefresh && (typeof obj.summary === 'function' || typeof obj.inventory === 'function' || typeof obj.authorizedFetch === 'function');
+          if (looksLikeSession) {
+            await obj.refresh();
+            refreshed.push(path || 'session');
+            return true;
+          }
+          return false;
+        };
+        const walk = async (obj, path, depth) => {
+          if (!obj || (typeof obj !== 'object' && typeof obj !== 'function') || depth > 3) return false;
+          if (await tryRefresh(obj, path)) return true;
+          let keys = [];
+          try { keys = Object.keys(obj); } catch (_) { return false; }
+          for (const k of keys) {
+            let v; try { v = obj[k]; } catch (_) { continue; }
+            if (!v || (typeof v !== 'object' && typeof v !== 'function')) continue;
+            if (await tryRefresh(v, path + '.' + k)) return true;
+            if (depth < 2) {
+              // shallow nested scan (e.g. readyCoordinator.activeNoticer.session)
+              let innerKeys = [];
+              try { innerKeys = Object.keys(v); } catch (_) { continue; }
+              for (const k2 of innerKeys) {
+                let v2; try { v2 = v[k2]; } catch (_) { continue; }
+                if (await tryRefresh(v2, path + '.' + k + '.' + k2)) return true;
+              }
+            }
+          }
+          return false;
+        };
+
+        const app = window.__kartRenderQaApp;
+        const roots = [
+          ['app', app],
+          ['app.ready', app?.ready],
+          ['app.readyCoordinator', app?.readyCoordinator],
+        ];
+        for (const [name, r0] of roots) {
+          if (!r0) continue;
+          if (await walk(r0, name, 0)) {
+            couponLog(`已刷新遊戲 session（${refreshed[refreshed.length - 1] || 'ok'}）`);
+            return true;
+          }
+        }
+
+        // Known path fallback (observed in live app): readyCoordinator.activeNoticer.session
+        const known = app?.readyCoordinator?.activeNoticer?.session;
+        if (await tryRefresh(known, 'app.readyCoordinator.activeNoticer.session')) {
+          couponLog(`已刷新遊戲 session（${refreshed[refreshed.length - 1]}）`);
+          return true;
+        }
+      } catch (e) {
+        couponLog(`刷新遊戲 session 失敗（不影響領取）: ${String(e && (e.message || e))}`);
+      }
+      return false;
+    }
+    async function claimCouponOnce(auto) {
+      const requestId = newRequestId();
+      couponSet('last', '領取中...');
+      const { res, body } = await couponApi('/api/shop/free-coupon/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId }),
+      });
+      if (!res.ok) {
+        const code = couponErrCode(res, body);
+        couponState.last = `失敗 (${code})`;
+        couponSet('last', couponState.last);
+        couponLog(`${auto ? '自動' : '手動'}領取失敗: ${code}`);
+        return { ok: false, code, body };
+      }
+      const granted = body && body.granted && typeof body.granted === 'object' ? body.granted : {};
+      const dup = !!(body && body.duplicate);
+      if (!dup) {
+        couponState.claimed += 1;
+        couponState.totalGranted += Number(granted.coupon || 0);
+      }
+      couponState.last = dup ? '已處理過（重複 requestId）' : `成功：+${formatGrant(granted)}`;
+      couponRender();
+      couponLog(`${auto ? '自動' : '手動'}${dup ? '重複' : '成功'}：${formatGrant(granted)}`);
+      // best effort UI refresh (may update top-bar/balance; original shop panel may still need reopen)
+      bestEffortSessionRefresh().then((ok) => {
+        if (!ok) couponLog('未找到可刷新的遊戲 session（領取已成功；可重開商店/重整確認）');
+      }).catch(() => {});
+      // refresh status but don't fail the claim result
+      refreshCouponStatus().catch(() => {});
+      return { ok: true, body, duplicate: dup };
+    }
+    async function runCouponAuto() {
+      if (couponState.running) return;
+      couponState.running = true;
+      couponState.stopRequested = false;
+      couponState.claimed = 0;
+      couponState.totalGranted = 0;
+      couponRender();
+      const mode = root.querySelector('[data-coupon="mode"]')?.value || 'count';
+      const count = Math.max(1, Math.floor(Number(root.querySelector('[data-coupon="count"]')?.value || 1)));
+      const intervalMs = Math.max(300, Math.floor(Number(root.querySelector('[data-coupon="interval"]')?.value || 800)));
+      couponLog(`自動領取開始：模式=${mode === 'count' ? '領取次數' : '領到上限/關閉'}，次數=${count}，間隔=${intervalMs}ms`);
+      setStatus(`自動領取中...（間隔 ${intervalMs}ms）`);
+      let i = 0;
+      while (!couponState.stopRequested) {
+        if (mode === 'count' && i >= count) break;
+        i += 1;
+        try {
+          const r = await claimCouponOnce(true);
+          if (!r.ok) {
+            const code = r.code || 'UNKNOWN';
+            if (['SHOP_CLAIM_CLOSED','BALANCE_LIMIT','LOGIN_REQUIRED','TOO_MANY_ATTEMPTS','INVALID_REQUEST_ID'].includes(code) || String(code).startsWith('HTTP_4')) {
+              couponLog(`自動停止：${code}`);
+              break;
+            }
+            couponLog(`自動停止（錯誤）：${code}`);
+            break;
+          }
+        } catch (e) {
+          couponState.last = `例外: ${String(e && (e.message || e))}`;
+          couponSet('last', couponState.last);
+          couponLog(`自動例外：${String(e && (e.message || e))}`);
+          break;
+        }
+        if (couponState.stopRequested) break;
+        if (mode === 'count' && i >= count) break;
+        await new Promise(r => setTimeout(r, intervalMs));
+      }
+      couponState.running = false;
+      couponState.stopRequested = false;
+      setStatus('自動領取已停止');
+      couponLog(`自動領取結束：成功次數=${couponState.claimed}，累計點券=${couponState.totalGranted}`);
+      refreshCouponStatus().catch(() => {});
+    }
+    function stopCouponAuto() {
+      if (!couponState.running) { setStatus('自動領取未在執行'); return; }
+      couponState.stopRequested = true;
+      couponLog('stop requested');
+      setStatus('正在停止自動領取...');
+    }
+
     function updatePerf() {
       const perf = window.__RKS_PERF__;
       if (!perf || typeof perf.sample !== 'function') return;
@@ -635,6 +886,15 @@
         resetSampleWindow();
         updatePerf();
         setStatus('已重設統計');
+      } else if (action === 'coupon-claim-once') {
+        claimCouponOnce(false).then((r)=>{
+          if (r && r.ok) setStatus('領取一次完成');
+          else setStatus(`領取失敗: ${(r && r.code) || 'UNKNOWN'}`);
+        }).catch((e)=>setStatus(`領取失敗: ${String(e&&e.message||e)}`));
+      } else if (action === 'coupon-auto-start') {
+        runCouponAuto().catch((e)=>setStatus(`自動領取錯誤: ${String(e&&e.message||e)}`));
+      } else if (action === 'coupon-auto-stop') {
+        stopCouponAuto();
       } else if (action === 'copy-perf-json') {
         const perf = window.__RKS_PERF__;
         const cfg = (perf && perf.config) || {};
@@ -708,6 +968,8 @@
     const destroy = () => {
       stopSampling();
       endDrag();
+      couponState.stopRequested = true;
+      couponState.running = false;
       window.removeEventListener('keydown', onGlobalKey, true);
       root.remove();
       style.remove();
